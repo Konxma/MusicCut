@@ -1,0 +1,13 @@
+dist/
+verify-cache/
+__pycache__/
+settings.json
+*.musiccut
+*.exe
+payload.zip
+PayloadVersion.cs
+MusicCut.ico
+*.mp3
+*.wav
+*.flac
+*.zip
