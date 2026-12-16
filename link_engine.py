@@ -1,0 +1,499 @@
+"""Link analysis, bounded downloads and lossless audio remuxing."""
+import ctypes as ct
+from ctypes import wintypes as wt
+from concurrent.futures import ThreadPoolExecutor,as_completed
+from dataclasses import dataclass,asdict
+from pathlib import Path
+import hashlib,io,json,math,os,re,shutil,string,subprocess,tempfile,threading,time,uuid,zipfile
+from urllib.parse import urlsplit,parse_qs
+from urllib.request import build_opener,HTTPRedirectHandler,Request
+import preferences as prefs
+import storage
+from preferences import tr
+from engine import FLAGS,BASE
+
+ROOT=prefs.path.parent
+TOOLS=BASE/'bin' if (BASE/'bin/yt-dlp.exe').exists() else BASE.parent.parent/'work/deps'
+NODE=TOOLS/'node.exe' if (TOOLS/'node.exe').exists() else Path('C:/Program Files/nodejs/node.exe')
+FORMATS=('Original','MP3 320 kbps','MP3 192 kbps','M4A','Opus','FLAC','WAV')
+DEFAULT='{num} - {title}'
+YT='https://www.youtube.com/watch?v='
+LIMIT=500
+
+@dataclass(eq=False)
+class Track:
+    title:str
+    artist:str=''
+    duration:float=0
+    link:str=''
+    cover:str=''
+    album:str=''
+    year:str=''
+    spotify:bool=False
+    chosen:bool=True
+    reason:str=''
+    collection:str=''
+
+def parse_link(text):
+    text=text.strip()
+    if len(text)>4096 or re.search(r'[\s\\\x00-\x1f]',text):raise ValueError(tr('Invalid URL','Некоректне посилання'))
+    if '://' not in text:text='https://'+text
+    u=urlsplit(text);host=u.hostname or ''
+    invalid=ValueError(tr('Paste a YouTube, YouTube Music or Spotify link.','Встав посилання на YouTube, YouTube Music або Spotify.'))
+    if u.scheme not in ('https','http') or u.netloc.lower()!=host:raise invalid
+    if host=='open.spotify.com':
+        m=re.fullmatch(r'/(?:intl-[\w-]+/)?(track|album|playlist)/([a-zA-Z0-9]{22})/?',u.path)
+        if not m:raise invalid
+        return 'spotify','/'.join(m.groups())
+    if host not in ('youtu.be','youtube.com','www.youtube.com','m.youtube.com','music.youtube.com'):raise invalid
+    q=parse_qs(u.query)
+    pl=q.get('list',[''])[0]
+    if pl and u.path in ('/playlist','/watch','/browse','/') and re.fullmatch(r'[\w-]{4,200}',pl,re.ASCII):
+        if pl.startswith('RD') and 'v' in q:pass
+        else:return 'playlist','https://www.youtube.com/playlist?list='+pl
+    if host=='music.youtube.com' and re.fullmatch(r'/browse/MPRE[\w-]+',u.path):
+        return 'album','https://music.youtube.com'+u.path
+    vid=u.path.strip('/') if host=='youtu.be' else q.get('v',[''])[0] if u.path=='/watch' else u.path.split('/')[-1] if u.path.startswith(('/shorts/','/embed/','/live/')) else ''
+    if not re.fullmatch('[a-zA-Z0-9_-]{11}',vid):raise invalid
+    return 'single',YT+vid
+
+class Stop(Exception):pass
+
+# Windows Job objects include the yt-dlp launcher, its worker and JS runtime.
+class Job:
+    def __init__(self,p):
+        k=ct.WinDLL('kernel32',use_last_error=True)
+        k.CreateJobObjectW.restype=wt.HANDLE
+        for f in (k.CloseHandle,k.AssignProcessToJobObject,k.TerminateJobObject,k.SetInformationJobObject):
+            f.restype=wt.BOOL
+        k.AssignProcessToJobObject.argtypes=[wt.HANDLE,wt.HANDLE]
+        self.k=k;self.h=wt.HANDLE(k.CreateJobObjectW(None,None))
+        info=(ct.c_uint32*36)()
+        info[4]=0x2000
+        if not self.h or not k.SetInformationJobObject(self.h,9,ct.byref(info),144) or not k.AssignProcessToJobObject(self.h,int(p._handle)):
+            self.close()
+            if p.poll() is None:
+                p.kill();p.wait()
+                raise OSError('Windows Job assignment failed')
+    def close(self):
+        if self.h:self.k.CloseHandle(self.h);self.h=None
+
+class Control:
+    def __init__(self):
+        self.stop=threading.Event();self.paused=threading.Event()
+        self.lock=threading.Lock();self.live={}
+    def check(self):
+        if self.stop.is_set():raise Stop()
+    def wait(self):
+        while self.paused.is_set() and not self.stop.wait(.12):pass
+        self.check()
+    def interrupt(self,all_jobs=False):
+        with self.lock:
+            for p,(job,transfer) in list(self.live.items()):
+                if transfer or all_jobs:job.close()
+    def cancel(self):
+        self.stop.set();self.interrupt(True)
+    def pause(self):
+        self.paused.set();self.interrupt()
+    def run(self,args,progress=None,timeout=150,cwd=None,binary=False,env=None):
+        while True:
+            self.wait()
+            with self.lock:
+                self.check()
+                p=subprocess.Popen([str(a) for a in args],cwd=cwd,env=env,creationflags=FLAGS,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE if binary else subprocess.STDOUT,encoding=None if binary else 'utf8',errors=None if binary else 'replace')
+                job=Job(p);self.live[p]=(job,progress is not None)
+            timed_out=threading.Event()
+            def expire(p=p,job=job,timed_out=timed_out):
+                with self.lock:
+                    if p in self.live:timed_out.set();job.close()
+            timer=threading.Timer(timeout,expire);timer.daemon=True;timer.start()
+            lines=[]
+            try:
+                if binary:
+                    output,err=p.communicate()
+                    self.check()
+                    if p.returncode:raise RuntimeError(err.decode('utf8','replace')[-500:])
+                    return output
+                with p.stdout:
+                    for line in p.stdout:
+                        if progress and line.startswith('MC|'):
+                            try:progress(*map(number,line.strip().split('|')[1:]))
+                            except (TypeError,ValueError):pass
+                        else:lines.append(line)
+                code=p.wait()
+            finally:
+                timer.cancel()
+                with self.lock:
+                    aborted=not job.h
+                    self.live.pop(p,None);job.close()
+                p.wait()
+            self.check()
+            if aborted and progress and not timed_out.is_set():continue
+            if aborted:raise TimeoutError(tr('Connection timed out','Перевищено час очікування'))
+            if code:raise RuntimeError((''.join(lines).strip() or f'Exit {code}')[-480:])
+            return ''.join(lines)
+    def yt(self,bin_dir,*args,**kwargs):
+        exe=ROOT/'tools/yt-dlp.exe'
+        if not exe.exists():exe=TOOLS/'yt-dlp.exe'
+        with tempfile.TemporaryDirectory(prefix='mc-yt-',ignore_cleanup_errors=True) as tmp:
+            kwargs['env']=dict(os.environ,TEMP=tmp,TMP=tmp)
+            return self.run([exe,'--ignore-config','--no-cache-dir','--no-color','--encoding','utf-8','--no-warnings','--no-remote-components','--no-js-runtimes','--js-runtimes','node:'+str(NODE),'--ffmpeg-location',bin_dir,'--socket-timeout','15','--retries','2','--fragment-retries','2','--extractor-retries','1','--abort-on-unavailable-fragments','--no-geo-bypass',*args],**kwargs)
+def number(n):
+    try:
+        v=float(n);return v if math.isfinite(v) and v>0 else 0
+    except (ValueError,TypeError):return 0
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*a):return None
+
+def fetch(url,limit,ctrl,hosts,timeout=12,redirect=False):
+    ctrl.check()
+    u=urlsplit(url)
+    if u.scheme!='https' or not any(u.netloc==h or u.netloc.endswith('.'+h) for h in hosts):raise ValueError('Unsupported host')
+    # Keep cancellation responsive even during DNS and TLS negotiation.
+    from concurrent.futures import Future
+    response=Future()
+    def reader():
+        try:response.set_result(read_url(url,limit,ctrl,timeout,redirect))
+        except Exception as exc:response.set_exception(exc)
+    threading.Thread(target=reader,daemon=True).start()
+    deadline=time.monotonic()+timeout*3
+    while not response.done():
+        if ctrl.stop.wait(.08):raise Stop()
+        if time.monotonic()>deadline:raise TimeoutError('HTTP timeout')
+    ctrl.check()
+    return response.result()
+
+def read_url(url,limit,ctrl,timeout,redirect):
+    client=build_opener() if redirect else build_opener(NoRedirect)
+    with client.open(Request(url,headers={'User-Agent':'MusicCut/1.9','Accept-Language':'en'}),timeout=timeout) as resp:
+        data=bytearray()
+        while True:
+            ctrl.check();part=resp.read(65536)
+            if not part:break
+            data.extend(part)
+            if len(data)>limit:raise ValueError('Response too large')
+    return bytes(data)
+
+def update(ctrl):
+    api='https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
+    release=json.loads(fetch(api,3000000,ctrl,['api.github.com']))
+    asset=next(a for a in release['assets'] if a['name']=='yt-dlp.exe')
+    url=asset['browser_download_url']
+    if not url.startswith('https://github.com/yt-dlp/yt-dlp/releases/download/'):raise ValueError('Bad release URL')
+    data=fetch(url,100*1024**2,ctrl,['github.com'],35,True)
+    if 'sha256:'+hashlib.sha256(data).hexdigest()!=asset['digest']:raise ValueError('SHA-256 mismatch')
+    dest=ROOT/'tools/yt-dlp.exe';dest.parent.mkdir(parents=True,exist_ok=True)
+    tmp=dest.with_name(uuid.uuid4().hex+'.tmp')
+    try:
+        tmp.write_bytes(data);ctrl.check();os.replace(tmp,dest)
+    finally:tmp.unlink(missing_ok=True)
+    return release['tag_name']
+
+def spotify(ref,ctrl):
+    raw=fetch('https://open.spotify.com/embed/'+ref,10_000_000,ctrl,['open.spotify.com'])
+    m=re.search(rb'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',raw,re.S)
+    if not m:raise ValueError(tr('No public Spotify track list','Немає публічного списку Spotify'))
+    entity=json.loads(m[1])['props']['pageProps']['state']['data']['entity']
+    images=entity.get('visualIdentity',{}).get('image',[]) or entity.get('coverArt',{}).get('sources',[])
+    if isinstance(images,dict):images=images.get('sources',[])
+    cover=next((x['url'] for x in images if isinstance(x,dict) and x.get('url')),'')
+    items=[entity] if ref.startswith('track/') else entity.get('trackList',[])
+    album=ref.startswith('album/')
+    return [Track(t['title'],t.get('subtitle') or ', '.join(a['name'] for a in t.get('artists',[])),number(t.get('duration'))/1000,'',cover,entity.get('title','') if album else '',str(entity.get('releaseDate') or '')[:4] if album else '',True,collection=entity.get('title','') if not ref.startswith('track/') else '') for t in items if t.get('title')]
+
+def thumb(t):
+    return t.get('thumbnail') or next((a['url'] for a in reversed(t.get('thumbnails') or []) if a.get('url')),'')
+def artist(t):
+    return t.get('artist') or t.get('channel') or t.get('uploader') or ''
+def analyse(url,bin_dir,ctrl):
+    kind,ref=parse_link(url)
+    if kind=='spotify':tracks=spotify(ref,ctrl)
+    else:
+        if kind=='album':
+            page=fetch(ref,12_000_000,ctrl,['music.youtube.com']).decode('utf8','replace')
+            m=re.search(r'list=(OLAK5uy_[\w-]+)',page)
+            if not m:m=re.search(r'(OLAK5uy_[a-zA-Z0-9_-]{20,})',page)
+            if not m:raise ValueError(tr('Use Share album → Copy link.','Скористайся «Поділитися альбомом → Копіювати посилання».'))
+            ref='https://www.youtube.com/playlist?list='+m[1]
+        data=json.loads(ctrl.yt(bin_dir,'-J','--flat-playlist','--ignore-no-formats-error','--playlist-end','501','--',ref,timeout=300))
+        items=data.get('entries',[data]);tracks=[]
+        collection=(data.get('title') or '') if 'entries' in data else ''
+        is_album='list=OLAK' in ref or kind=='album'
+        if is_album:collection=re.sub(r'^(?:Album|Альбом)\s*[-:–—]\s*','',collection,flags=re.I)
+        for t in items:
+            t=t or {};vid=t.get('id','');title=t.get('track') or t.get('title') or '—'
+            ok=bool(re.fullmatch('[A-Za-z0-9_-]{11}',vid)) and t.get('availability') not in ('private','premium_only','subscriber_only','needs_auth') and title.lower() not in ('[private video]','[deleted video]') and t.get('live_status') not in ('is_live','is_upcoming')
+            tracks.append(Track(title,artist(t),number(t.get('duration')),YT+vid if ok else '',thumb(t),t.get('album') or (collection if is_album else '') or '',str(t.get('release_year') or t.get('upload_date') or '')[:4],False,ok,'' if ok else tr('Unavailable','Недоступно')))
+            tracks[-1].collection=collection
+    if not tracks:raise ValueError(tr('No public tracks found','Публічних треків не знайдено'))
+    if len(tracks)>LIMIT:raise ValueError(tr('Select a list of up to 500 tracks.','Вибери список до 500 треків.'))
+    return tracks
+
+def match(track,bin_dir,ctrl):
+    query=(track.artist+' '+track.title+' official audio')[:200]
+    results=json.loads(ctrl.yt(bin_dir,'-J','--flat-playlist','--','ytsearch5:'+query))
+    def words(s):return set(re.findall(r'\w+',s.casefold()))
+    options=[]
+    for t in results.get('entries',[]):
+        if not t or not re.fullmatch('[A-Za-z0-9_-]{11}',t.get('id','')):continue
+        delta=abs(number(t.get('duration'))-track.duration) if track.duration else 0
+        if delta>max(8,track.duration*.05):continue
+        got=words((t.get('title') or '')+' '+artist(t))
+        want=words(track.title);who=words(track.artist)
+        if not want or len(want&got)<.65*len(want) or (who and not who&got):continue
+        if (got-want-who)&{'cover','remix','karaoke','slowed','nightcore','live','sped'}:continue
+        options.append((delta+len(who-got)*2,t['id']))
+    if not options:raise ValueError(tr('No close YouTube match','Не знайдено відповідника YouTube'))
+    return YT+min(options)[1]
+
+def artwork(url,ctrl,size=480):
+    if not url:return None
+    from PIL import Image,ImageOps
+    try:
+        data=fetch(url,4_000_000,ctrl,['ytimg.com','googleusercontent.com','ggpht.com','scdn.co','spotifycdn.com'],6)
+        with Image.open(io.BytesIO(data)) as im:
+            if im.width*im.height>16_000_000:return None
+            im.thumbnail((size,size));out=io.BytesIO()
+            im.convert('RGB').save(out,'JPEG',quality=90)
+            return out.getvalue()
+    except Stop:raise
+    except Exception:return None
+
+
+def stem(template,n,t):
+    for literal,key,fmt,conv in string.Formatter().parse(template):
+        if key is not None and (key not in {'num','title','artist','album','year'} or fmt or conv):
+            raise ValueError(tr('Use {num}, {artist}, {album}, {year}, {title}','Доступні {num}, {artist}, {album}, {year}, {title}'))
+    value=template.format(num=f'{n:02d}',title=t.title,artist=t.artist,album=t.album,year=t.year)
+    value=re.sub(r'[\x00-\x1f<>:"/\\|?*]','_',value).strip(' .')[:110].rstrip(' .')
+    if re.match(r'(?i)^(con|prn|aux|nul|com\d|lpt\d)(\.|$)',value):value='_'+value
+    return value or f'{n:02d}'
+
+def publish(src,dest,ctrl):
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent,delete=False,suffix='.part') as out:
+        tmp=Path(out.name)
+        try:
+            with open(src,'rb') as inp:
+                while block:=inp.read(1024**2):
+                    ctrl.check();out.write(block)
+            out.close();ctrl.check()
+            for i in range(100000):
+                candidate=dest if not i else dest.with_stem(f'{dest.stem} ({i+1})')
+                try:
+                    if os.name=='nt':tmp.rename(candidate)
+                    else:os.link(tmp,candidate)
+                    return candidate
+                except FileExistsError:continue
+            raise FileExistsError(dest)
+        finally:
+            out.close();tmp.unlink(missing_ok=True)
+
+def convert(bin_dir,source,track,n,fmt,ctrl,cover=None):
+    probe=json.loads(ctrl.run([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_entries','stream=codec_name,bit_rate','-of','json',source]))
+    stream=probe['streams'][0];codec=stream['codec_name']
+    ext={'Original':{'aac':'m4a','opus':'webm','vorbis':'webm','mp3':'mp3','flac':'flac','alac':'m4a'}.get(codec,'mka'),'M4A':'m4a','Opus':'opus','FLAC':'flac','WAV':'wav'}.get(fmt,'mp3')
+    out=source.with_name('audio.'+ext)
+    args=[bin_dir/'ffmpeg.exe','-nostdin','-v','error','-y','-i',source]
+    attach=cover and ext in ('m4a','mp3','flac')
+    if attach:args+=['-i',cover]
+    args+=['-map','0:a:0','-map_metadata','-1','-map_chapters','-1']
+    if attach:args+=['-map','1:v:0','-c:v','copy','-disposition:v','attached_pic']
+    if fmt=='Original' or (fmt=='M4A' and codec in ('aac','alac')) or (fmt=='Opus' and codec=='opus') or (fmt=='FLAC' and codec=='flac') or (ext=='mp3' and codec=='mp3' and number(stream.get('bit_rate'))==int(fmt.split()[1])*1000):
+        args+=['-c:a','copy']
+    elif ext=='mp3':args+=['-c:a','libmp3lame','-b:a',fmt.split()[1]+'k']
+    elif ext=='m4a':args+=['-c:a','aac','-b:a','256k']
+    elif ext=='opus':args+=['-c:a','libopus','-b:a','160k']
+    elif ext=='flac':args+=['-c:a','flac','-sample_fmt','s32','-bits_per_raw_sample','24']
+    else:args+=['-c:a','pcm_f32le','-rf64','auto']
+    for key,value in dict(title=track.title,artist=track.artist,album=track.album,track=n,date=track.year).items():
+        if value:args+=['-metadata',key+'='+str(value).replace('\0','')[:500]]
+    if cover and ext in ('webm','mka'):
+        args+=['-attach',cover,'-metadata:s:t','mimetype=image/jpeg','-metadata:s:t','filename=cover.jpg']
+    ctrl.run(args+[out],timeout=3600)
+    if cover and ext in ('opus','wav'):
+        try:
+            if ext=='opus':
+                import base64
+                from mutagen.oggopus import OggOpus
+                from mutagen.flac import Picture
+                audio=OggOpus(out);pic=Picture();pic.type=3;pic.mime='image/jpeg';pic.data=cover.read_bytes()
+                audio['metadata_block_picture']=[base64.b64encode(pic.write()).decode()];audio.save()
+            else:
+                from mutagen.wave import WAVE
+                from mutagen.id3 import APIC,TIT2,TPE1,TALB,TRCK,TDRC
+                audio=WAVE(out)
+                if audio.tags is None:audio.add_tags()
+                for field,value in [(TIT2,track.title),(TPE1,track.artist),(TALB,track.album),(TRCK,str(n)),(TDRC,track.year)]:
+                    if value:audio.tags.add(field(encoding=3,text=[value]))
+                audio.tags.add(APIC(encoding=3,mime='image/jpeg',type=3,data=cover.read_bytes()));audio.save()
+        except (ImportError,ValueError,OverflowError):pass
+    return out
+
+def download(bin_dir,t,n,fmt,folder,ctrl,emit):
+    from dataclasses import replace
+    ctrl.wait();folder.mkdir(exist_ok=True,parents=True)
+    url=t.link
+    if t.spotify:
+        emit(tr('Matching','Пошук'),0,0,0)
+        matched=folder/'match.txt'
+        if matched.exists():url=matched.read_text('utf8')
+        else:
+            url=match(t,bin_dir,ctrl)
+            matched.write_text(url,'utf8')
+    if not url or parse_link(url)[0]!='single':raise ValueError('Unavailable')
+    def report(done,total,estimate,speed,eta):
+        emit(tr('Downloading','Завантаження'),min(.94,.94*done/max(total or estimate,1)),speed,eta)
+    emit(tr('Connecting','З’єднання'),0,0,0)
+    ctrl.yt(bin_dir,'--no-playlist','--no-simulate','--match-filter','!is_live & !has_drm','--continue','--write-info-json','--no-write-playlist-metafiles','--newline','--progress','--progress-delta','0.35','--progress-template','download:MC|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s','-f','bestaudio/best','-o','source.%(ext)s','--',url,progress=report,timeout=7200,cwd=folder)
+    ctrl.wait()
+    data=json.loads((folder/'source.info.json').read_text('utf8'))
+    if data.get('is_live') or data.get('has_drm'):raise ValueError(tr('Protected or live stream','Захищений або прямий ефір'))
+    src=next(x for x in folder.glob('source.*') if x.suffix.lower() in ('.webm','.m4a','.mp4','.mp3','.ogg','.opus','.flac','.mkv','.aac','.mka'))
+    meta=replace(t,title=t.title if t.spotify else data.get('track') or t.title,artist=t.artist if t.spotify else artist(data) or t.artist,album=t.album or data.get('album') or '',year=t.year or str(data.get('release_year') or data.get('upload_date') or '')[:4])
+    emit(tr('Processing','Обробка'),.96,0,0)
+    image=artwork((t.cover if t.spotify else '') or thumb(data) or t.cover,ctrl);cover=None
+    if image:cover=folder/'cover.jpg';cover.write_bytes(image)
+    ctrl.wait()
+    try:return convert(bin_dir,src,meta,n,fmt,ctrl,cover)
+    except RuntimeError:
+        if not cover:raise
+        return convert(bin_dir,src,meta,n,fmt,ctrl)
+
+def album_name(tracks):
+    first=tracks[0]
+    title=first.collection or first.album or (first.title if len(tracks)==1 else 'MusicCut')
+    return stem('{title}',1,Track(title))[:65].rstrip(' .') or 'MusicCut'
+
+def default_dest(tracks,target):
+    base=storage.root()/'Downloads'
+    title=album_name(tracks)
+    return base/(title+'.zip' if target=='zip' else title)
+
+def history_dir():
+    return ROOT/'History'
+
+def read_history():
+    for file in history_dir().glob('*/queue.json'):
+        try:
+            if not re.fullmatch('[a-f0-9]{32}',file.parent.name):continue
+            data=json.loads(file.read_text('utf8'))
+            if not isinstance(data,dict) or not isinstance(data.get('tracks'),list) or not data['tracks']:continue
+            if not isinstance(data['tracks'][0].get('title'),str):continue
+            if not isinstance(data.get('results'),dict) or not isinstance(data.get('updated'),(int,float)):continue
+            if data.get('fmt') not in FORMATS or data.get('target') not in ('timeline','folder','both','zip'):continue
+            yield file.parent.name,data
+        except (ValueError,OSError,AttributeError,TypeError):continue
+
+def saved_paths(data):
+    if data.get('archive') and Path(data['archive']).is_file():return [Path(data['archive'])]
+    return [Path(v) for k,v in sorted(data['results'].items(),key=lambda kv:int(kv[0])) if Path(v).is_file()]
+
+def lock_queue(directory):
+    import msvcrt
+    handle=(directory/'lock').open('a+b')
+    try:
+        handle.seek(0);msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+    except OSError:
+        handle.close()
+        raise RuntimeError(tr('This queue is already open.','Ця черга вже відкрита.'))
+    return handle
+
+class Batch:
+    def __init__(self,tracks,bin_dir,fmt,target,dest,parallel,template,url="",uid=None):
+        self.tracks=list(tracks);self.bin=bin_dir;self.fmt=fmt;self.target=target
+        self.dest=Path(dest) if dest else default_dest(self.tracks,target)
+        self.parallel=min(3,max(1,int(parallel)));self.ctrl=Control()
+        self.results={};self.errors={};self.names={};self.zipfile=None
+        self.template=template;self.url=url;self.created=time.time()
+        self.uid=uid or uuid.uuid4().hex
+        if not re.fullmatch('[a-f0-9]{32}',self.uid):raise ValueError('Invalid queue')
+        self.directory=history_dir()/self.uid
+        self.work=self.directory/'parts'
+        self.handle=None
+        used=set()
+        for n,t in enumerate(self.tracks,1):
+            base=stem(template,n,t);name=base;i=1
+            while name.casefold() in used:
+                i+=1;name=f'{base} ({i})'
+            self.names[n]=name;used.add(name.casefold())
+        self.directory.mkdir(parents=True,exist_ok=True)
+        self.handle=lock_queue(self.directory)
+        try:
+            if uid:
+                data=json.loads((self.directory/'queue.json').read_text('utf8'))
+                self.created=data.get('created',data['updated'])
+                if data.get('archive') and Path(data['archive']).is_file() and len(data['results'])==len(self.tracks):
+                    try:
+                        with zipfile.ZipFile(data['archive']) as archive:
+                            if all(Path(v).name in archive.NameToInfo for v in data['results'].values()):
+                                raise ValueError(tr('Archive already saved','Архів уже збережено'))
+                    except zipfile.BadZipFile:pass
+                for k,v in data['results'].items():
+                    if Path(v).is_file():self.results[int(k)]=Path(v)
+            self.save()
+        except Exception:
+            self.handle.close();raise
+    @classmethod
+    def resume(cls,uid,data,bin_dir):
+        return cls([Track(**t) for t in data['tracks']],bin_dir,data['fmt'],data['target'],
+                   data['dest'],data['parallel'],data['template'],data['url'],uid)
+    def save(self):
+        data=dict(tracks=[asdict(t) for t in self.tracks],results={k:str(p) for k,p in self.results.items()},
+                  created=self.created,updated=time.time(),errors=self.errors,url=self.url,template=self.template,fmt=self.fmt,target=self.target,
+                  dest=str(self.dest),parallel=self.parallel,archive=str(self.zipfile) if self.zipfile else '')
+        tmp=self.directory/'queue.tmp'
+        with tmp.open('w',encoding='utf8') as f:
+            json.dump(data,f,ensure_ascii=False);f.flush();os.fsync(f.fileno())
+        tmp.replace(self.directory/'queue.json')
+    def run(self,emit):
+        self.work.mkdir(exist_ok=True)
+        def one(n,t):
+            self.ctrl.wait()
+            folder=self.work/str(n)
+            result=download(self.bin,t,n,self.fmt,folder,self.ctrl,lambda *args:emit(n,*args))
+            self.ctrl.wait()
+            dest=self.work/'zip' if self.target=='zip' else self.dest
+            path=publish(result,dest/(self.names[n]+result.suffix),self.ctrl)
+            shutil.rmtree(folder,ignore_errors=True)
+            return path
+        self.errors.clear()
+        with ThreadPoolExecutor(max_workers=self.parallel) as pool:
+            tasks={pool.submit(one,n,t):n for n,t in enumerate(self.tracks,1) if n not in self.results}
+            for future in as_completed(tasks):
+                n=tasks[future]
+                try:
+                    self.results[n]=future.result()
+                except Stop:pass
+                except Exception as e:
+                    self.errors[n]=str(e)[:500]
+                    self.save()
+                    emit(n,tr('Failed','Помилка'),0,0,0)
+                else:
+                    try:self.save()
+                    except OSError:
+                        self.ctrl.cancel();raise
+                    emit(n,tr('Done','Готово'),1,0,0)
+        self.ctrl.wait()
+        if self.target=='zip' and self.results and not self.errors:self.archive()
+    def archive(self):
+        tmp=self.work/'mix.zip'
+        with zipfile.ZipFile(tmp,'w',allowZip64=True) as z:
+            for p in self.paths():
+                with p.open('rb') as inp,z.open(p.name,'w',force_zip64=True) as out:
+                    while data:=inp.read(1024**2):self.ctrl.wait();out.write(data)
+        self.zipfile=publish(tmp,self.dest,self.ctrl)
+        self.save()
+    def paths(self):return [self.results[i] for i in sorted(self.results)]
+    def cleanup(self,discard=False):
+        self.ctrl.cancel()
+        if not self.handle or self.handle.closed:return
+        try:
+            if len(self.results)==len(self.tracks) and (self.target!='zip' or self.zipfile):
+                shutil.rmtree(self.work,ignore_errors=True)
+            else:
+                (self.work/'mix.zip').unlink(missing_ok=True)
+        except OSError:pass
+        finally:self.handle.close()

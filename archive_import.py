@@ -1,5 +1,7 @@
 """Safe, lossless audio-only ZIP import and numeric ordering."""
 from __future__ import annotations
+import preferences as prefs
+from preferences import tr
 
 import hashlib
 import os
@@ -39,7 +41,7 @@ class ImportTrack:
 
     @property
     def source(self):
-        return Path(self.path).name if self.entry_index is not None else 'Standalone file'
+        return Path(self.path).name if self.entry_index is not None else tr('Standalone file','Окремий файл')
 
 
 def natural_key(name):
@@ -57,7 +59,7 @@ def scan_inputs(paths):
         p=Path(raw).resolve()
         if p.suffix.lower()!='.zip':
             if p.is_file():tracks.append(ImportTrack(str(p),None,p.name,p.stat().st_size))
-            else:warnings.append(f'{p.name}: file not found')
+            else:warnings.append(tr(f'{p.name}: file not found',f'{p.name}: файл не знайдено'))
             continue
         try:
             with zipfile.ZipFile(p) as z:
@@ -66,15 +68,15 @@ def scan_inputs(paths):
                     if info.is_dir():continue
                     member=info.filename.replace('\\','/')
                     if Path(member).suffix.lower() not in AUDIO_SUFFIXES or '__MACOSX' in member.split('/') or member.rsplit('/',1)[-1].startswith('._'):continue
-                    if stat.S_ISLNK(info.external_attr>>16):warnings.append(f'{p.name}: skipped link {member}');continue
-                    if info.flag_bits&1:warnings.append(f'{p.name}: password required for {member}');continue
-                    if info.file_size>MAX_TRACK_BYTES:raise ValueError('A track exceeds 4 GiB')
+                    if stat.S_ISLNK(info.external_attr>>16):warnings.append(tr(f'{p.name}: skipped link {member}',f'{p.name}: пропущено посилання {member}'));continue
+                    if info.flag_bits&1:warnings.append(tr(f'{p.name}: password required for {member}',f'{p.name}: пароль захищає {member}'));continue
+                    if info.file_size>MAX_TRACK_BYTES:raise ValueError(tr('A track exceeds 4 GiB','Один із треків перевищує 4 ГіБ'))
                     size+=info.file_size
-                    if size>MAX_AUDIO_BYTES:raise ValueError('Audio in this archive exceeds 16 GiB')
+                    if size>MAX_AUDIO_BYTES:raise ValueError(tr('Audio in this archive exceeds 16 GiB','Аудіофайли в архіві перевищують 16 ГіБ'))
                     audio.append(ImportTrack(str(p),i,info.filename,info.file_size,info.CRC))
-                    if len(audio)>MAX_AUDIO_FILES:raise ValueError('A ZIP can contain up to 1200 tracks')
+                    if len(audio)>MAX_AUDIO_FILES:raise ValueError(tr('A ZIP can contain up to 1200 tracks','В одному ZIP дозволено до 1200 треків'))
                 if audio:tracks.extend(audio)
-                else:warnings.append(f'{p.name}: no audio files found')
+                else:warnings.append(tr(f'{p.name}: no audio files found',f'{p.name}: аудіофайлів не знайдено'))
         except (OSError,ValueError,zipfile.BadZipFile,NotImplementedError) as exc:
             warnings.append(f'{p.name}: {exc}')
     return tracks,warnings
@@ -82,7 +84,8 @@ def scan_inputs(paths):
 
 def cache_root():
     override=os.environ.get('MUSICCUT_IMPORT_CACHE')
-    return Path(override) if override else Path(os.environ.get('LOCALAPPDATA',Path.home()))/'MusicCut'/'ImportedAudio'
+    import storage
+    return Path(override) if override else storage.root()/'ImportedAudio'
 
 
 def safe_name(name):
@@ -123,16 +126,16 @@ def unpack_archive(items,root):
         with zipfile.ZipFile(archive) as z:
             listing=z.infolist()
             for item in items:
-                if item.entry_index>=len(listing):raise ValueError('ZIP changed after preview')
+                if item.entry_index>=len(listing):raise ValueError(tr('ZIP changed after preview','ZIP змінився після попереднього перегляду'))
                 info=listing[item.entry_index]
-                if (info.filename,info.file_size,info.CRC)!=(item.member,item.size,item.crc):raise ValueError('ZIP changed after preview')
+                if (info.filename,info.file_size,info.CRC)!=(item.member,item.size,item.crc):raise ValueError(tr('ZIP changed after preview','ZIP змінився після попереднього перегляду'))
                 p=cached_path(stage,item);p.parent.mkdir(parents=True,exist_ok=True);size=0;crc=0
                 with z.open(info,'r') as src,p.open('xb') as out:
                     for block in iter(lambda:src.read(1024*1024),b''):
                         size+=len(block)
-                        if size>item.size or size>MAX_TRACK_BYTES:raise ValueError('Extracted track size does not match the archive')
+                        if size>item.size or size>MAX_TRACK_BYTES:raise ValueError(tr('Extracted track size does not match the archive','Розмір розпакованого треку не відповідає опису'))
                         crc=zlib.crc32(block,crc);out.write(block)
-                if size!=item.size or crc&0xffffffff!=item.crc:raise ValueError(f'Corrupted track: {item.name}')
+                if size!=item.size or crc&0xffffffff!=item.crc:raise ValueError(tr(f'Corrupted track: {item.name}',f'Пошкоджений трек: {item.name}'))
         (stage/'.complete').write_text(digest,'ascii')
         try:stage.rename(dest)
         except OSError:

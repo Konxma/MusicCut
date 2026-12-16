@@ -31,7 +31,7 @@ class UITests(unittest.TestCase):
                 a.export_dialog(False)
                 win=a.grab_current()
                 self.assertIsInstance(win,tk.Toplevel)
-                next(w for w in walk(win) if isinstance(w,ttk.Button) and w['text']=='Export').invoke()
+                next(w for w in walk(win) if isinstance(w,ttk.Button) and w['text'] in ('Export','Експорт')).invoke()
                 a.update()
                 self.assertIsNone(a.grab_current())
                 self.assertFalse(a.busy)
@@ -44,6 +44,70 @@ class UITests(unittest.TestCase):
         with patch.object(a,'destroy') as destroy:
             a.finish_export(['mix.mp3'],[])
             destroy.assert_called_once()
+    def test_preferences(self):
+        import preferences as prefs, ui, tempfile
+        from unittest.mock import patch
+        a=self.app
+        a.clips=[clip('alpha.wav',300)]
+        a.sel=0
+        a.refresh()
+        a.set_cursor(a.clips[0],55)
+        a.update()
+        a.start.set('00:01.000')
+        with tempfile.TemporaryDirectory() as folder, patch.object(prefs,'path',Path(folder)/'prefs.json'):
+            for lang,theme in [('uk','dark'),('en','dark'),('en','light'),('uk','light')]:
+                a.options[lang].invoke()
+                a.options[theme].invoke()
+                a.update()
+                self.assertEqual(a.start.get(),'00:01.000')
+                self.assertEqual(a.cursor[1],55)
+                self.assertEqual(a.add['text'],'Add tracks / ZIP' if lang=='en' else 'Додати треки / ZIP')
+                self.assertEqual(a['bg'],'#090A0C' if theme=='dark' else '#F5F6F6')
+                from tkinter import ttk
+                style=ttk.Style(a)
+                self.assertEqual(a.cv.cget('bg'),ui.TIMELINE)
+                for axis in ('Horizontal','Vertical'):
+                    color=style.lookup(axis+'.TScrollbar','background',('disabled',))
+                    self.assertEqual(color,'#D1DCDD' if theme=='light' else '#273036')
+                self.assertTrue(all(w.winfo_ismapped() for w in a.options.values()))
+                prefs.load()
+                self.assertEqual((prefs.language,prefs.theme),(lang,theme))
+        prefs.load()
+        ui.palette()
+    def test_transition_settings(self):
+        import preferences as prefs, ui, tempfile
+        from unittest.mock import patch
+        from tkinter import ttk
+        def all_children(w):
+            for child in w.winfo_children():
+                yield child
+                yield from all_children(child)
+        a=self.app
+        with tempfile.TemporaryDirectory() as folder, patch.object(prefs,'path',Path(folder)/'prefs.json'):
+            prefs.load()
+            self.assertEqual(prefs.fade_ms,8)
+            for lang,theme,n in [('uk','light',150),('en','dark',0),('uk','dark',8),('en','light',500)]:
+                a.options[lang].invoke()
+                a.options[theme].invoke()
+                a.update()
+                a.transition_btn.invoke()
+                a.update()
+                w=a.grab_current()
+                widgets=list(all_children(w))
+                buttons=[b for b in widgets if isinstance(b,ttk.Button)]
+                save=next(b for b in buttons if b['style']=='Primary.TButton')
+                field=next(b for b in widgets if isinstance(b,ttk.Entry))
+                field.delete(0,'end')
+                field.insert(0,'501')
+                self.assertTrue(save.instate(['disabled']))
+                buttons[[0,8,50,150,500].index(n)].invoke()
+                self.assertEqual(field.get(),str(n))
+                save.invoke()
+                prefs.load()
+                self.assertEqual((prefs.fade_ms,prefs.language,prefs.theme),(n,lang,theme))
+        prefs.load()
+        ui.palette()
+
     def test_zoom_bar(self):
         a=self.app
         a.clips=[clip('test.wav',900)]

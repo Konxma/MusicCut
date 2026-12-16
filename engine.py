@@ -1,4 +1,7 @@
+import re
 import os, sys, json, shutil, subprocess, math, array
+import preferences as prefs
+from preferences import tr
 from pathlib import Path
 from dataclasses import dataclass, field
 
@@ -15,9 +18,11 @@ def find_tools():
     if found: paths.append(Path(found).parent)
     return next((p for p in paths if all((p/(n+'.exe')).is_file() for n in ('ffmpeg','ffprobe','ffplay'))),None)
 
-def checked(cmd):
+def checked(cmd,ctrl=None):
+    if ctrl is not None:
+        return ctrl.run(cmd,timeout=3600,binary=True)
     p=subprocess.run([str(x) for x in cmd],creationflags=FLAGS,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    if p.returncode: raise RuntimeError(p.stderr.decode('utf-8','replace').strip() or 'FFmpeg error')
+    if p.returncode: raise RuntimeError(p.stderr.decode('utf-8','replace').strip() or tr('FFmpeg error','Помилка FFmpeg'))
     return p.stdout
 
 @dataclass
@@ -40,30 +45,43 @@ class Clip:
     @property
     def length(self):return (self.end-self.start)/self.rate
 
-def probe(bin_dir,path):
-    d=json.loads(checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_streams','-of','json',path]))
-    if not d.get('streams'): raise RuntimeError('No audio stream found')
+def probe(bin_dir,path,ctrl=None):
+    d=json.loads(checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_streams','-of','json',path],ctrl))
+    if not d.get('streams'): raise RuntimeError(tr('No audio stream found','У файлі немає аудіо'))
     s=d['streams'][0]; rate=int(s['sample_rate']); channels=int(s['channels'])
     def integer(v):
         try:return int(v)
         except (ValueError,TypeError):return 0
-    raw=checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_frames','-show_entries','frame=nb_samples','-of','csv=p=0',path]).decode('utf-8','replace')
+    raw=checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_frames','-show_entries','frame=nb_samples','-of','csv=p=0',path],ctrl).decode('utf-8','replace')
     samples=sum(int(v) for line in raw.splitlines() if (v:=line.strip().split(',')[0]).isdigit())
-    if samples<1:raise RuntimeError('Could not count audio samples')
+    if samples<1:raise RuntimeError(tr('Could not count audio samples','Не вдалося визначити кількість аудіосемплів'))
     return Clip(str(Path(path).resolve()),samples,rate,channels,s.get('channel_layout') or {1:'mono',2:'stereo'}.get(channels,f'{channels}c'),s.get('codec_name','?'),s.get('sample_fmt',''),integer(s.get('bits_per_raw_sample')) or integer(s.get('bits_per_sample')),0,samples)
 
-def waveform(bin_dir,c):
-    raw=checked([bin_dir/'ffmpeg.exe','-v','error','-i',c.path,'-map','0:a:0','-ac','1','-ar','2000','-f','f32le','-'])
+def waveform(bin_dir,c,ctrl=None):
+    raw=checked([bin_dir/'ffmpeg.exe','-v','error','-i',c.path,'-map','0:a:0','-ac','1','-ar','2000','-f','f32le','-'],ctrl)
     a=array.array('f');a.frombytes(raw[:len(raw)//4*4]);
     if sys.byteorder!='little':a.byteswap()
     step=max(1,math.ceil(len(a)/1800));return [min(1,max(abs(v) for v in a[i:i+step])) for i in range(0,len(a),step)]
 
 def seconds(s):
-    parts=s.strip().replace(',','.').split(':');result=0
-    if len(parts)>3:raise ValueError('Invalid time format')
-    for p in parts:result=result*60+float(p)
-    if not math.isfinite(result) or result<0:raise ValueError('Invalid time')
+    # Pasted timestamps may have spaces next to separators.
+    s=re.sub(r'\s*([:.,])\s*',r'\1',s.strip()).replace(',','.')
+    if not re.fullmatch(r'(?:[0-9]{1,6}:){0,2}(?:[0-9]{1,6}(?:\.[0-9]*)?|\.[0-9]+)',s):
+        raise ValueError(tr('Enter a time such as 00:32.125 or 32.125 seconds.',
+                            'Введи час у форматі 00:32.125 або 32,125 секунди.'))
+    result=0
+    for part in s.split(':'):
+        result=result*60+float(part)
     return result
+
+def trim_sample(text,clip,current,is_end=False):
+    value=seconds(text)
+    # Re-entering displayed milliseconds should preserve sub-ms sample precision.
+    if value==seconds(tc(current/clip.rate,True)):
+        return current
+    if is_end and value>=seconds(tc(clip.duration,True)):
+        return clip.samples
+    return round(value*clip.rate)
 
 def tc(t,precise=False):
     ms=round(max(0,t)*1000);m,s=divmod(ms//1000,60);h,m=divmod(m,60)
@@ -83,9 +101,9 @@ def pcm_codec(cs):
 def flac_ok(cs):return compatible(cs) and all(c.fmt.rstrip('p') in ('u8','s16','s32') and depth(c)<=24 for c in cs)
 
 def exact_command(bin_dir,cs,out,mode):
-    if not compatible(cs):raise ValueError('Sample rates or channels differ. Export separately to avoid resampling.')
+    if not compatible(cs):raise ValueError(tr('Sample rates or channels differ. Export separately to avoid resampling.','Несумісні частоти або канали. Експортуйте окремо, щоб уникнути ресемплінгу.'))
     if mode=='flac':
-        if not flac_ok(cs):raise ValueError('FLAC would require quantization. Use WAV.')
+        if not flac_ok(cs):raise ValueError(tr('FLAC would require quantization. Use WAV.','FLAC потребував би квантування. Використайте WAV.'))
         samplefmt='s16' if max(map(depth,cs))<=16 else 's32'
     else:
         samplefmt={'pcm_u8':'u8','pcm_s16le':'s16','pcm_s24le':'s32','pcm_s32le':'s32','pcm_s64le':'s64','pcm_f32le':'flt','pcm_f64le':'dbl'}[pcm_codec(cs)]
@@ -97,7 +115,7 @@ def exact_command(bin_dir,cs,out,mode):
     else:label='[a0]'
     cmd+=['-filter_complex',';'.join(chains),'-map',label,'-map_metadata','-1','-map_chapters','-1']
     if mode=='flac':
-        if not flac_ok(cs):raise ValueError('FLAC would require quantization. Use WAV.')
+        if not flac_ok(cs):raise ValueError(tr('FLAC would require quantization. Use WAV.','FLAC потребував би квантування. Використайте WAV.'))
         b=16 if max(map(depth,cs))<=16 else 24;cmd+=['-c:a','flac','-sample_fmt','s16' if b==16 else 's32','-bits_per_raw_sample',str(b)]
     else:cmd+=['-c:a',pcm_codec(cs),'-rf64','auto']
     return cmd+[out]
@@ -111,7 +129,7 @@ def mp3_ok(cs):
 def export_mp3(bin_dir,cs,out):
     import tempfile
     if not mp3_ok(cs):
-        raise ValueError('Use MP3 tracks with matching sample rates and channel counts.')
+        raise ValueError(tr('Use MP3 tracks with matching sample rates and channel counts.','Потрібні MP3 з однаковою частотою та кількістю каналів.'))
     with tempfile.TemporaryDirectory(dir=Path(out).parent) as folder:
         lines=['ffconcat version 1.0']
         for i,c in enumerate(cs):
@@ -120,9 +138,9 @@ def export_mp3(bin_dir,cs,out):
                 path=Path(folder)/f'{i}.mp3'
                 checked(copy_command(bin_dir,c,path))
                 if not checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_entries','packet=size','-of','csv=p=0',path]).strip():
-                    raise ValueError('Too short for MP3. Try WAV.')
+                    raise ValueError(tr('Too short for MP3. Try WAV.','Фрагмент надто короткий для MP3. Спробуйте WAV.'))
             name=path.as_posix()
-            if any(x in name for x in '\r\n'): raise ValueError('Invalid path')
+            if any(x in name for x in '\r\n'): raise ValueError(tr('Invalid path','Некоректний шлях'))
             lines.append("file '"+name.replace("'","'\\''")+"'")
         manifest=Path(folder)/'tracks.ffconcat'
         manifest.write_text('\n'.join(lines)+'\n',encoding='utf8')
@@ -130,4 +148,4 @@ def export_mp3(bin_dir,cs,out):
                  '-map','0:a:0','-map_metadata','-1','-c:a','copy','-f','mp3',out])
         result=probe(bin_dir,out)
         if result.codec!='mp3' or result.rate!=cs[0].rate or result.channels!=cs[0].channels or abs(result.duration-sum(c.length for c in cs))>len(cs)*5*1152/result.rate:
-            raise ValueError('Could not verify MP3 duration. Try WAV.')
+            raise ValueError(tr('Could not verify MP3 duration. Try WAV.','Не вдалося перевірити тривалість MP3. Спробуйте WAV.'))
