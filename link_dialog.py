@@ -174,10 +174,39 @@ class LinkDialog(tk.Toplevel):
     def wheel(self,e):
         self.yview('scroll',-int(e.delta/120)*4,'units');return 'break'
     def index(self,e):return int(self.cv.canvasy(e.y)//self.row)
+    def manual_source(self,i):
+        t=self.tracks[i]
+        win=tk.Toplevel(self)
+        win.transient(self);ui.dark_title(win)
+        win.title(tr('Choose audio source','Вибрати джерело аудіо'))
+        box=ttk.Frame(win,padding=18);box.pack()
+        ttk.Label(box,text=f'{i+1:02d} · {t.artist} — {t.title}',wraplength=480,font=self.bold).pack(anchor='w')
+        ttk.Label(box,text=self.batch.errors[i+1][:300],wraplength=480,style='Meta.TLabel').pack(anchor='w',pady=8)
+        ttk.Label(box,text=tr('YouTube video URL · leave blank for automatic matching','Посилання на відео YouTube · порожнє поле для автопошуку')).pack(anchor='w')
+        field=ttk.Entry(box,width=64);field.pack(fill='x',pady=8);field.insert(0,t.link)
+        def close():
+            win.destroy()
+            if self.winfo_exists():self.grab_set()
+        def save():
+            previous=t.link
+            try:
+                url=field.get().strip()
+                t.link=net.single_source(url) if url else ''
+                self.batch.save()
+            except (OSError,ValueError) as error:
+                t.link=previous
+                messagebox.showerror(win.title(),str(error),parent=win);return
+            self.stats[i+1]=(tr('Manual link','Вручну') if t.link else tr('Auto','Автопошук'),0,0,0)
+            close();self.paint()
+        ui.button(box,tr('Save','Зберегти'),save,'Primary.TButton').pack(side='right')
+        ui.button(box,tr('Cancel','Скасувати'),close).pack(side='right',padx=6)
+        win.protocol('WM_DELETE_WINDOW',close);win.bind('<Escape>',lambda e:close())
+        win.bind('<Return>',lambda e:save());win.grab_set();field.focus_set()
     def press(self,e):
         i=self.index(e)
         if not 0<=i<len(self.tracks):return
         if self.batch:
+            if not self.active and self.tracks[i].spotify and i+1 in self.batch.errors:return self.manual_source(i)
             if i+1 in self.batch.errors:messagebox.showwarning(self.tracks[i].title,self.batch.errors[i+1],parent=self)
             return
         if self.active:return
@@ -403,6 +432,8 @@ class LinkDialog(tk.Toplevel):
         elif mode=='update':
             self.reset_controls();self.state_text.set('yt-dlp '+result)
         elif mode=='download' and self.batch.errors:
+            if any(t.spotify for t in self.tracks):
+                self.notice.configure(text=tr('Click a failed track to specify a YouTube video, then retry failed tracks.','Натисни на трек із помилкою, щоб указати відео YouTube, потім натисни «Повторити невдалі».'))
             self.state_text.set(tr('Failed','Помилки')+f': {len(self.batch.errors)} / {len(self.tracks)}')
             self.start.configure(text=tr('Retry failed','Повторити невдалі'),state='normal')
             self.details.pack(side='right',before=self.cancel,padx=4)

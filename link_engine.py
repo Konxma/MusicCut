@@ -1,4 +1,5 @@
 """Link analysis, bounded downloads and lossless audio remuxing."""
+import unicodedata
 import ctypes as ct
 from ctypes import wintypes as wt
 from concurrent.futures import ThreadPoolExecutor,as_completed
@@ -231,22 +232,63 @@ def analyse(url,bin_dir,ctrl):
     if len(tracks)>LIMIT:raise ValueError(tr('Select a list of up to 500 tracks.','Вибери список до 500 треків.'))
     return tracks
 
+def terms(text):
+    text=unicodedata.normalize('NFKD',text.casefold())
+    text=''.join(x for x in text if not unicodedata.combining(x))
+    text=re.sub(r'\b(?:ver(?:sion)?|v)\.?\s*(\d+)\b',r'version \1',text)
+    return re.findall(r'[^\W_]+',text)
+
+def score_match(track,item):
+    vid=item.get('id') or ''
+    if not re.fullmatch('[A-Za-z0-9_-]{11}',vid):return
+    if item.get('availability') in ('private','premium_only','subscriber_only','needs_auth') or item.get('has_drm') or item.get('is_live') or item.get('live_status') in ('is_live','is_upcoming'):return
+    duration=number(item.get('duration'))
+    delta=abs(duration-track.duration) if track.duration else 0
+    if track.duration and (not duration or delta>min(14,max(4,track.duration*.04))):return
+    title=terms(item.get('title') or '')
+    channel=terms(artist(item))
+    who=set(terms(track.artist.split(',')[0]))
+    want=terms(track.title)
+    got=set(title)
+    if not want or not who or not who.issubset(got|set(channel)):return
+    if 'full' in got and 'album' in got and 'album' not in want:return
+    # A version number, demo or live designation is part of the recording identity.
+    variants={'cover','remix','karaoke','slowed','nightcore','live','sped','instrumental','demo','acoustic','rehearsal','extended','loop','reaction','tutorial','reverb','remaster','remastered','edit','unplugged','ai'}
+    if (got-who)&variants != (set(want)-who)&variants:return
+    def versions(words):
+        return [x for i,x in enumerate(words) if i and words[i-1]=='version' and x.isdigit()]
+    if versions(want)!=versions(title):return
+    if set(want)=={'version'} and 'version' not in got:return
+    required=set(want)-{'version'} if 'demo' in want else set(want)
+    if not required.issubset(got):return
+    topic=channel[-1:]==['topic'] and who.issubset(channel)
+    official=who.issubset(channel)
+    extra=got-set(want)-who-{'official','audio','video','lyrics','lyric','hd','hq','visualizer','music'}
+    if extra and len(required)<=2 and not extra.issubset(set(terms(track.album))|{'dsbm','sub','version'}):return
+    return (0 if topic else 1 if official else 2, len(extra),delta)
+
+def candidates(track,bin_dir,ctrl,exclude=()):
+    seen=set(exclude)
+    simple=' '.join(terms(track.title))
+    queries=[track.artist+' '+simple,track.artist+' '+track.title+' '+track.album,
+             track.artist+' '+simple+' official audio']
+    for query in dict.fromkeys(' '.join(q.split())[:200] for q in queries):
+        ctrl.wait()
+        results=json.loads(ctrl.yt(bin_dir,'-J','--flat-playlist','--','ytsearch12:'+query,timeout=60))
+        options=[]
+        for item in results.get('entries') or []:
+            if not item or item.get('id') in seen:continue
+            rank=score_match(track,item)
+            if rank is not None:options.append((rank,item['id']))
+        for rank,vid in sorted(options):
+            if vid in seen:continue
+            seen.add(vid)
+            yield YT+vid
+
 def match(track,bin_dir,ctrl):
-    query=(track.artist+' '+track.title+' official audio')[:200]
-    results=json.loads(ctrl.yt(bin_dir,'-J','--flat-playlist','--','ytsearch5:'+query))
-    def words(s):return set(re.findall(r'\w+',s.casefold()))
-    options=[]
-    for t in results.get('entries',[]):
-        if not t or not re.fullmatch('[A-Za-z0-9_-]{11}',t.get('id','')):continue
-        delta=abs(number(t.get('duration'))-track.duration) if track.duration else 0
-        if delta>max(8,track.duration*.05):continue
-        got=words((t.get('title') or '')+' '+artist(t))
-        want=words(track.title);who=words(track.artist)
-        if not want or len(want&got)<.65*len(want) or (who and not who&got):continue
-        if (got-want-who)&{'cover','remix','karaoke','slowed','nightcore','live','sped'}:continue
-        options.append((delta+len(who-got)*2,t['id']))
-    if not options:raise ValueError(tr('No close YouTube match','Не знайдено відповідника YouTube'))
-    return YT+min(options)[1]
+    url=next(candidates(track,bin_dir,ctrl),None)
+    if not url:raise ValueError(tr('No matching recording on YouTube','Не знайдено відповідної версії на YouTube'))
+    return url
 
 def artwork(url,ctrl,size=480):
     if not url:return None
@@ -332,25 +374,55 @@ def convert(bin_dir,source,track,n,fmt,ctrl,cover=None):
         except (ImportError,ValueError,OverflowError):pass
     return out
 
-def download(bin_dir,t,n,fmt,folder,ctrl,emit):
-    from dataclasses import replace
-    ctrl.wait();folder.mkdir(exist_ok=True,parents=True)
-    url=t.link
-    if t.spotify:
-        emit(tr('Matching','Пошук'),0,0,0)
-        matched=folder/'match.txt'
-        if matched.exists():url=matched.read_text('utf8')
-        else:
-            url=match(t,bin_dir,ctrl)
-            matched.write_text(url,'utf8')
-    if not url or parse_link(url)[0]!='single':raise ValueError('Unavailable')
+def single_source(url):
+    kind,canonical=parse_link(url)
+    if kind!='single':raise ValueError(tr('Use a link to one YouTube video.','Вкажи посилання на одне відео YouTube.'))
+    return canonical
+
+def fetch_audio(bin_dir,url,folder,ctrl,emit):
     def report(done,total,estimate,speed,eta):
         emit(tr('Downloading','Завантаження'),min(.94,.94*done/max(total or estimate,1)),speed,eta)
     emit(tr('Connecting','З’єднання'),0,0,0)
     ctrl.yt(bin_dir,'--no-playlist','--no-simulate','--match-filter','!is_live & !has_drm','--continue','--write-info-json','--no-write-playlist-metafiles','--newline','--progress','--progress-delta','0.35','--progress-template','download:MC|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s','-f','bestaudio/best','-o','source.%(ext)s','--',url,progress=report,timeout=7200,cwd=folder)
     ctrl.wait()
+    if not (folder/'source.info.json').is_file():
+        raise ValueError(tr('No available audio stream','Немає доступного аудіопотоку'))
     data=json.loads((folder/'source.info.json').read_text('utf8'))
     if data.get('is_live') or data.get('has_drm'):raise ValueError(tr('Protected or live stream','Захищений або прямий ефір'))
+    if data.get('id')!=url[-11:]:raise ValueError('Unexpected video ID')
+    return data
+
+def download(bin_dir,t,n,fmt,folder,ctrl,emit):
+    from dataclasses import replace
+    ctrl.wait();folder.mkdir(exist_ok=True,parents=True)
+    if t.spotify and not t.link:
+        emit(tr('Matching','Пошук'),0,0,0)
+        urls=candidates(t,bin_dir,ctrl)
+    else:urls=iter([single_source(t.link)])
+    failure=None
+    # Each candidate owns its partial files. Never resume a different recording.
+    for attempt in range(3):
+        ctrl.wait()
+        url=next(urls,None)
+        if not url:break
+        dest=folder/url[-11:] if t.spotify else folder
+        dest.mkdir(exist_ok=True)
+        if attempt:emit(tr('Alternative','Інший запис'),0,0,0)
+        try:
+            data=fetch_audio(bin_dir,url,dest,ctrl,emit)
+            if t.spotify and not t.link and score_match(t,data) is None:
+                raise ValueError(tr('Recording differs from Spotify metadata','Запис не збігається з даними Spotify'))
+        except (ValueError,RuntimeError) as exc:
+            if not t.spotify or t.link or re.search(r'429|too many requests|sign in|not a bot|network is unreachable|disk full|no space left',str(exc),re.I):raise
+            failure=exc
+            continue
+        folder=dest
+        break
+    else:
+        raise failure
+    if not url:
+        if failure:raise failure
+        raise ValueError(tr('No matching recording on YouTube','Не знайдено відповідної версії на YouTube'))
     src=next(x for x in folder.glob('source.*') if x.suffix.lower() in ('.webm','.m4a','.mp4','.mp3','.ogg','.opus','.flac','.mkv','.aac','.mka'))
     meta=replace(t,title=t.title if t.spotify else data.get('track') or t.title,artist=t.artist if t.spotify else artist(data) or t.artist,album=t.album or data.get('album') or '',year=t.year or str(data.get('release_year') or data.get('upload_date') or '')[:4])
     emit(tr('Processing','Обробка'),.96,0,0)

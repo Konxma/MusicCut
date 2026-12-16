@@ -12,8 +12,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Local lossless audio editor")]
 [assembly: AssemblyProduct("MusicCut")]
 [assembly: AssemblyCompany("MusicCut")]
-[assembly: AssemblyVersion("1.9.4.0")]
-[assembly: AssemblyFileVersion("1.9.4.0")]
+[assembly: AssemblyVersion("1.9.5.0")]
+[assembly: AssemblyFileVersion("1.9.5.0")]
 
 internal sealed class SetupView : Form
 {

@@ -1,4 +1,4 @@
-# MusicCut 1.9.4
+# MusicCut 1.9.5
 
 Timeline preview uses one Windows audio device with an adjustable crossfade (default 8 ms, range 0–500 ms, capped at half of each adjacent clip) at joins. Select Transition next to Fit before starting playback. Zero disables overlap. Preview is 48 kHz stereo. Exports and source files retain their existing timing and formats.
 
@@ -11,7 +11,7 @@ Click History on the main window or choose Download history in Import from link.
 Album names are displayed when available and used in tags, the {album} field and the suggested ZIP filename. Regular playlists retain their list title separately from track albums.
 
 ## Import from link
-Paste a public YouTube or YouTube Music video, album or playlist. Choose Analyze, drag rows, then download authorized audio to the timeline, folder, ZIP or both folder and timeline. Public Spotify embeds provide metadata only. The app searches YouTube for similar titles, artists and durations. Matches can differ and Spotify may expose only part of a list. No sign-in or protected streams.
+Paste a public YouTube or YouTube Music video, album or playlist. Choose Analyze, drag rows, then download authorized audio to the timeline, folder, ZIP or both folder and timeline. Public Spotify embeds provide metadata only. The app searches YouTube for similar titles, artists and durations. Automatic matching prefers Topic channels and checks version labels and duration. Click a failed Spotify row after the batch finishes to choose a specific YouTube video, then retry. Matches can differ and Spotify may expose only part of a list. No sign-in or protected streams.
 
 Original copies compressed audio packets. FLAC and WAV cannot restore lost detail. Up to three transfers run together. Pause resumes partial transfers where supported. Retry keeps successes. Finish accepts a partial list. Ctrl+Z removes the group from the timeline while preserving source files. Timeline sources are retained under %LOCALAPPDATA%\MusicCut\Downloads for saved projects.
 

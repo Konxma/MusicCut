@@ -22,6 +22,61 @@ class LinkTests(unittest.TestCase):
         self.src=self.root/'source.webm'
         self.c.run([self.bin/'ffmpeg.exe','-v','error','-f','lavfi','-i','sine=duration=0.8','-c:a','libopus',self.src])
 
+    def test_spotify_versions(self):
+        t=n.Track('Frustrated - Version 2','Decalius',276.58,spotify=True)
+        topic=dict(id='aaaaaaaaaaa',title='Frustrated (Version 2)',channel='Decalius - Topic',duration=277)
+        other=dict(topic,id='bbbbbbbbbbb',channel='Upload',title='Decalius - Frustrated V2',duration=276.58)
+        for title in ['Frustrated','Frustrated Version 1','Frustrated V2 (Cover)','Frustrated V2 instrumental','Frustrated V2 live']:
+            self.assertIsNone(n.score_match(t,dict(topic,title=title)))
+        for field in [dict(has_drm=True),dict(availability='private'),dict(duration=320),dict(channel='Another Artist')]:
+            self.assertIsNone(n.score_match(t,dict(topic,**field)))
+        with patch.object(self.c,'yt',side_effect=[json.dumps(dict(entries=[])),json.dumps(dict(entries=[other,topic]))]) as yt:
+            self.assertEqual(n.match(t,self.bin,self.c),n.YT+topic['id'])
+            self.assertEqual(yt.call_count,2)
+        demo=n.Track('Unfair... - Demo Version','Decalius',235.68,spotify=True)
+        self.assertIsNotNone(n.score_match(demo,dict(topic,title='Unfair... (Demo Version)',duration=236)))
+        self.assertIsNone(n.score_match(demo,dict(topic,title='Unfair...',duration=236)))
+
+    def test_alternate_audio(self):
+        t=n.Track('Intro','Band',1,spotify=True)
+        ids=['aaaaaaaaaaa','bbbbbbbbbbb']
+        def get_audio(bin_dir,url,dest,ctrl,emit):
+            if url.endswith(ids[0]):
+                (dest/'source.webm.part').write_bytes(b'incomplete')
+                raise RuntimeError('Unavailable video')
+            self.assertFalse((dest/'source.webm.part').exists())
+            (dest/'source.webm').write_bytes(self.src.read_bytes())
+            return dict(id=ids[1],title='Intro',channel='Band - Topic',duration=1)
+        with patch.object(n,'candidates',return_value=iter(n.YT+i for i in ids)),patch.object(n,'fetch_audio',side_effect=get_audio):
+            result=n.download(self.bin,t,1,'Original',self.root/'queue',self.c,lambda *a:None)
+            self.assertTrue(result.is_file())
+            self.assertEqual(result.parent.name,ids[1])
+        self.assertEqual(n.single_source('https://youtu.be/aaaaaaaaaaa'),n.YT+ids[0])
+        with self.assertRaises(ValueError):n.single_source('https://youtube.com/playlist?list=abcdefgh')
+
+    def test_manual_spotify_source(self):
+        from link_dialog import LinkDialog
+        from tkinter import ttk
+        app=App()
+        try:
+            app.update()
+            d=app.link_window=LinkDialog(app)
+            t=n.Track('Title','Band',120,spotify=True)
+            d.tracks=[t]
+            d.batch=n.Batch(d.tracks,self.bin,'Original','timeline',self.root,1,n.DEFAULT)
+            d.batch.errors[1]='No match'
+            d.manual_source(0)
+            app.update()
+            box=d.grab_current().winfo_children()[0]
+            field=next(w for w in box.winfo_children() if isinstance(w,ttk.Entry))
+            field.insert(0,'https://youtu.be/aaaaaaaaaaa')
+            next(w for w in box.winfo_children() if isinstance(w,ttk.Button) and w['style']=='Primary.TButton').invoke()
+            saved=json.loads((d.batch.directory/'queue.json').read_text('utf8'))
+            self.assertEqual(saved['tracks'][0]['link'],n.YT+'aaaaaaaaaaa')
+        finally:
+            if app.link_window:app.link_window.close()
+            app.destroy()
+
     def test_restart_preserves_queue(self):
         url='https://music.youtube.com/playlist?list=OLAK5uy_test'
         raw=dict(title='Album - Descent',entries=[dict(id='eRsGyueVLvQ',title=t) for t in ['Intro','Sunday','Sommar']])

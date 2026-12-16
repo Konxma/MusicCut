@@ -16,7 +16,7 @@ def formats():return [(tr('Audio files and ZIP','Аудіофайли та ZIP')
 
 class App(tk.Tk):
     def __init__(self):
-        super().__init__();self.title(tr('MusicCut 1.9.4 — Audio editor','MusicCut 1.9.4 — Редактор аудіо'));self.geometry('1200x780');self.minsize(960,720);self.configure(bg=ui.BG)
+        super().__init__();self.title(tr('MusicCut 1.9.5 — Audio editor','MusicCut 1.9.5 — Редактор аудіо'));self.geometry('1200x780');self.minsize(960,720);self.configure(bg=ui.BG)
         self.bin=find_tools();self.clips=[];self.sel=-1;self.busy=False;self.scale=5;self.drag=None;self.proc=None;self.queue=[];self.playing=None
         # A cursor is independent of playback. Clip object identity keeps it attached during a reorder.
         self.cursor=None;self.play_mode='all';self.scrub=None;self.trim_before=None;self.row_drag=None;self.row_scroll_job=None;self.undo_stack=[];self.redo_stack=[]
@@ -33,7 +33,7 @@ class App(tk.Tk):
         for child in self.winfo_children():child.destroy()
         ui.palette()
         self.configure(bg=ui.BG)
-        self.title(tr('MusicCut 1.9.4 — Audio editor','MusicCut 1.9.4 — Редактор аудіо'))
+        self.title(tr('MusicCut 1.9.5 — Audio editor','MusicCut 1.9.5 — Редактор аудіо'))
         self.status.set(tr('Ready','Готово') if self.bin else tr('Set up FFmpeg','Налаштуйте FFmpeg'))
         self.build()
         self.refresh()
