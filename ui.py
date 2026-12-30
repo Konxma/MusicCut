@@ -4,6 +4,7 @@ from preferences import tr
 import tkinter as tk
 from tkinter import ttk
 import tkinter.font as tkfont
+from pathlib import Path
 import math
 from engine import tc
 
@@ -24,6 +25,37 @@ def palette():
         CLIP_EDGE='#A7BEC8'; WAVE='#496D80'; ACTIVE_CLIP='#D4F1EA'; ACTIVE_WAVE='#14695F'; HANDLE='#107568'
 palette()
 FONT='Segoe UI'; MONO='Consolas'
+
+def copy_titles(widget,titles,feedback):
+    if not titles:return 'break'
+    try:
+        widget.clipboard_clear()
+        widget.clipboard_append('\n'.join(titles))
+    except tk.TclError:
+        feedback(tr('Clipboard busy. Try again.','Буфер обміну зайнятий. Спробуй ще раз.'))
+    else:
+        feedback(tr('Copied','Скопійовано') if len(titles)==1 else
+                 tr('Titles copied','Назви скопійовано')+f' · {len(titles)}')
+    return 'break'
+
+def copy_key(e):
+    return e.keycode==67 or e.keysym.lower() in ('c','cyrillic_es')
+
+def bind_title_copy(tree,get_title,feedback):
+    def copy():
+        return copy_titles(tree,[get_title(key) for key in tree.selection()],feedback)
+    menu=tk.Menu(tree,tearoff=False,bg=SURFACE,fg=INK,activebackground=SELECTED,activeforeground=INK)
+    menu.add_command(label=tr('Copy title','Копіювати назву'),accelerator='Ctrl+C',command=copy)
+    def popup(event):
+        row=tree.identify_row(event.y)
+        if not row:return
+        tree.focus_set()
+        if row not in tree.selection():tree.selection_set(row)
+        menu.tk_popup(event.x_root,event.y_root)
+        return 'break'
+    tree.bind('<Button-3>',popup)
+    tree.bind('<Control-KeyPress>',lambda e:copy() if copy_key(e) else None)
+    tree.bind('<<Copy>>',lambda e:copy())
 
 def dark_title(window):
     import ctypes
@@ -271,6 +303,10 @@ def build(app):
     app.tree.column('name',width=192,minwidth=105,stretch=True);app.tree.column('time',width=98,minwidth=90,stretch=False,anchor='e');app.tree.column('format',width=140,minwidth=100,stretch=False,anchor='w')
     vs=ttk.Scrollbar(table,orient='vertical',command=app.tree.yview);vs.pack(side='right',fill='y');app.tree.configure(yscrollcommand=vs.set);app.tree.pack(side='left',fill='both',expand=True);app.tree.bind('<<TreeviewSelect>>',app.tree_select)
     app.tree.bind('<ButtonPress-1>',app.row_press);app.tree.bind('<B1-Motion>',app.row_motion);app.tree.bind('<ButtonRelease-1>',app.row_release)
+    def track_title(key):
+        clip=app.clips[int(key)]
+        return clip.title or Path(clip.name).stem
+    bind_title_copy(app.tree,track_title,app.status.set)
     order=ttk.Frame(ls);order.pack(fill='x',pady=(8,0));app.up_btn=button(order,tr('Move up','Раніше'),lambda:app.reorder(-1));app.up_btn.pack(side='left');app.down_btn=button(order,tr('Move down','Пізніше'),lambda:app.reorder(1));app.down_btn.pack(side='left',padx=8);app.remove_btn=button(order,tr('Remove','Видалити'),app.remove,'Danger.TButton');app.remove_btn.pack(side='right')
 
     eh=ttk.Frame(ed);eh.pack(fill='x');ttk.Label(eh,text=tr('Trim track','Обрізання треку'),style='Section.TLabel').pack(side='left');app.clip_length=ttk.Label(eh,text='—',style='SmallTime.TLabel');app.clip_length.pack(side='right')

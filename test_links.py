@@ -1,4 +1,4 @@
-import tempfile, unittest, threading, time, zipfile, json
+import tempfile, unittest, threading, time, zipfile, json, io, base64
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -177,6 +177,13 @@ class LinkTests(unittest.TestCase):
             h.filter.current(1);h.render();app.update()
             h.tracks.selection_set('2');app.update()
             self.assertEqual(h.pick(),[2])
+            with patch.object(h.tracks,'clipboard_clear'),patch.object(h.tracks,'clipboard_append') as copy:
+                h.tracks.event_generate('<<Copy>>')
+                copy.assert_called_once_with('Sunday')
+                h.tracks.selection_set('1','2')
+                h.tracks.event_generate('<<Copy>>')
+                copy.assert_called_with('Intro\nSunday')
+                h.tracks.selection_set('2')
             h.copy_files()
             for i in range(200):
                 app.update();time.sleep(.01)
@@ -217,6 +224,12 @@ class LinkTests(unittest.TestCase):
         with self.assertRaises(ValueError):n.stem('{title.__class__}',1,n.Track('abc'))
 
     def test_codecs(self):
+        from mutagen.id3 import ID3
+        from mutagen.wave import WAVE
+        from mutagen.flac import FLAC, Picture
+        from mutagen.oggopus import OggOpus
+        from mutagen.mp4 import MP4
+        from engine import probe
         jpg=self.root/'cover.jpg'
         Image.new('RGB',(80,80),'teal').save(jpg)
         def digest(p):
@@ -226,8 +239,162 @@ class LinkTests(unittest.TestCase):
                 out=n.convert(self.bin,self.src,n.Track('Ліс','Test',album='Test',year='2025'),1,fmt,self.c,jpg)
                 stream=json.loads(self.c.run([self.bin/'ffprobe.exe','-v','error','-select_streams','a:0','-show_streams','-of','json',out]))['streams'][0]
                 self.assertEqual(stream['codec_name'],codec)
+                self.assertEqual(probe(self.bin,out).title,'Ліс')
+                if out.suffix=='.m4a':
+                    self.assertEqual(MP4(out)['covr'][0],jpg.read_bytes())
+                else:
+                    if codec=='mp3':
+                        tags=ID3(out)
+                        self.assertEqual(tags.version[:2],(2,3))
+                        pic=tags.getall('APIC')[0]
+                    elif codec=='opus':
+                        self.assertEqual(out.suffix,'.opus')
+                        pic=Picture(base64.b64decode(OggOpus(out)['metadata_block_picture'][0]))
+                    elif codec=='flac':pic=FLAC(out).pictures[0]
+                    else:pic=WAVE(out).tags.getall('APIC')[0]
+                    self.assertEqual(pic.type,3)
+                    self.assertEqual(pic.data,jpg.read_bytes())
                 if codec=='opus':self.assertEqual(digest(self.src),digest(out))
                 if codec=='mp3':self.assertEqual(int(stream['bit_rate']),1000*int(fmt.split()[1]))
+
+    def test_cover_fallback_and_album_cache(self):
+        broken='https://i.ytimg.com/broken'
+        cover='https://i.scdn.co/large'
+        buf=io.BytesIO()
+        Image.new('RGB',(1280,720),'teal').save(buf,'PNG')
+        track=n.Track('Test',cover=broken,album_cover=cover,spotify=True)
+        with patch.object(n,'fetch',side_effect=[b'invalid',buf.getvalue()]) as fetch:
+            data=n.track_artwork(track,{},self.c)
+            self.assertEqual(Image.open(io.BytesIO(data)).size,(720,720))
+            self.assertEqual(n.artwork(cover,self.c),data)
+            self.assertEqual(fetch.call_count,2)
+        self.assertIsNone(n.artwork('https://localhost/image.png',self.c))
+        self.c.cancel()
+        with self.assertRaises(n.Stop):n.artwork(cover,self.c)
+
+    def test_spotify_individual_artwork(self):
+        def sources(*urls):
+            return dict(sources=[dict(url=url,width=w,height=w) for url,w in zip(urls,[64,640])])
+        entity=dict(title='Album',coverArt=sources('tiny','album'),
+                    trackList=[dict(title='One',coverArt=sources('tiny','song')),dict(title='Two')])
+        payload=dict(props=dict(pageProps=dict(state=dict(data=dict(entity=entity)))))
+        raw=('<script id="__NEXT_DATA__">'+json.dumps(payload)+'</script>').encode()
+        with patch.object(n,'fetch',return_value=raw):
+            album=n.spotify('album/example',self.c)
+            playlist=n.spotify('playlist/example',self.c)
+        self.assertEqual([t.cover for t in album],['song','album'])
+        self.assertEqual([t.cover for t in playlist],['song',''])
+        self.assertEqual(album[0].album,'Album')
+        self.assertEqual(playlist[0].album,'')
+
+    def test_automatic_name_and_copy(self):
+        self.root.joinpath('link.json').write_text(json.dumps(dict(template='Last song',fmt='MP3 320 kbps')))
+        app=App();app.update()
+        self.addCleanup(app.destroy)
+        app.import_link();d=app.link_window;app.update()
+        self.addCleanup(d.close)
+        self.assertEqual(d.pattern.get(),'')
+        self.assertEqual(d.fmt.get(),'MP3 320 kbps')
+        a=n.Track('Дощ {live}','Гурт - Topic',duration=10)
+        b=n.Track('Singer - Track','Singer',duration=5)
+        d.tracks=[a];d.count();d.paint();app.update()
+        self.assertEqual(d.pattern.get(),'Гурт - Дощ {live}')
+        self.assertEqual(n.stem(d.name_template(),1,a),d.pattern.get())
+        d.name_value.set('Manual name')
+        d.entry.insert(0,'https://youtu.be/aaaaaaaaaaa');d.invalidate()
+        self.assertEqual(d.pattern.get(),'')
+        d.tracks=[a,b];d.count();d.paint();app.update()
+        self.assertEqual(d.pattern.get(),n.DEFAULT)
+        self.assertIn('01 - ',d.name_label.cget('text'))
+        with patch.object(d,'clipboard_clear'),patch.object(d,'clipboard_append') as copy:
+            d.press(SimpleNamespace(x=d.copy_bounds()[0]+3,y=81))
+            copy.assert_called_once_with(b.title)
+            self.assertEqual(d.tracks,[a,b])
+            self.assertIsNone(d.drag)
+            d.step_row(-1);d.cv.focus_force();app.update()
+            d.cv.event_generate('<KeyPress>',keycode=67,state=4);app.update()
+            self.assertEqual(copy.call_count,2)
+            copy.assert_called_with(a.title)
+        d.press(SimpleNamespace(x=20,y=20))
+        self.assertEqual(d.pattern.get(),b.title)
+        d.name_value.set('Custom')
+        d.auto_btn.invoke()
+        self.assertEqual(d.pattern.get(),b.title)
+        d.name_value.set('Give this file a name')
+        with patch.object(d,'run_batch'),patch.object(n,'default_dest',return_value=self.root/'files'):
+            d.begin()
+        self.assertEqual(d.batch.names[1],'Give this file a name')
+        self.assertEqual(json.loads(d.conf.read_text())['template'],'')
+        self.assertEqual(json.loads((d.batch.directory/'queue.json').read_text('utf8'))['template'],'Give this file a name')
+
+    def test_custom_patterns_and_names(self):
+        t=n.Track('Song','Artist',album='Record')
+        self.assertEqual(n.reusable_template('yesterday'),'')
+        self.assertEqual(n.reusable_template('{title.invalid}'),'')
+        custom='{artist} - {album} - {title}'
+        self.assertEqual(n.reusable_template(custom),custom)
+        self.assertEqual(n.stem(n.auto_template([t],custom),1,t),'Artist - Record - Song')
+        self.assertEqual(n.auto_template([n.Track('Song')]),'{title}')
+        self.assertEqual(n.stem(n.auto_template([t]),1,t),'Artist - Song')
+        t.title='Song...'
+        self.assertEqual(n.stem(n.auto_template([t]),1,t),'Artist - Song…')
+        self.assertEqual(t.title,'Song...')
+
+    def test_editor_clipboard_uses_tags(self):
+        from engine import probe
+        jpg=self.root/'cover.jpg'
+        Image.new('RGB',(128,128),'green').save(jpg)
+        title='Назва треку...'
+        track=n.Track(title,'Гурт',album='Альбом',year='2025')
+        result=n.convert(self.bin,self.src,track,1,'MP3 320 kbps',self.c,jpg)
+        app=App()
+        self.addCleanup(app.destroy)
+        app.clips=[probe(self.bin,result),probe(self.bin,self.src)]
+        app.sel=0;app.refresh();app.update()
+        with patch.object(app.tree,'clipboard_clear'),patch.object(app.tree,'clipboard_append') as copy:
+            app.tree.event_generate('<<Copy>>')
+            copy.assert_called_once_with(title)
+            app.select(1)
+            app.tree.event_generate('<<Copy>>')
+            copy.assert_called_with('source')
+
+    def test_download_zip_and_export_cover(self):
+        from engine import probe,export_mp3
+        from mutagen.id3 import ID3
+        from shutil import copyfile
+        url='https://i.ytimg.com/test'
+        buf=io.BytesIO();Image.new('RGB',(640,480),'green').save(buf,'JPEG')
+        tracks=[n.Track(title,'Artist',link=n.YT+'a'*11,album='Album',cover=url) for title in ('Intro','Track')]
+        b=n.Batch(tracks,self.bin,'MP3 320 kbps','zip',self.root/'songs.zip',1,n.DEFAULT)
+        self.addCleanup(b.cleanup)
+        def provide(bin_dir,link,folder,ctrl,emit):
+            copyfile(self.src,folder/'source.webm')
+            return {'thumbnail':url}
+        with patch.object(n,'fetch_audio',side_effect=provide),patch.object(n,'fetch',return_value=buf.getvalue()) as request:
+            b.run(lambda *args:None)
+        self.assertEqual(b.errors,{})
+        self.assertEqual(request.call_count,1)
+        with zipfile.ZipFile(b.zipfile) as z:
+            self.assertEqual(z.namelist(),['01 - Intro.mp3','02 - Track.mp3'])
+            tags=ID3(io.BytesIO(z.read(z.namelist()[0])))
+            self.assertEqual(str(tags['TALB']),'Album')
+            self.assertEqual(tags.getall('APIC')[0].type,3)
+        clips=[probe(self.bin,p) for p in b.paths()]
+        clips[0].start=500
+        out=self.root/'cut.mp3'
+        export_mp3(self.bin,clips[:1],out)
+        self.assertEqual(ID3(out).getall('APIC')[0].data,tags.getall('APIC')[0].data)
+        self.assertEqual(str(ID3(out)['TIT2']),'Intro')
+        export_mp3(self.bin,clips,out)
+        self.assertEqual(str(ID3(out)['TALB']),'Album')
+        self.assertNotIn('TIT2',ID3(out))
+        self.assertEqual(ID3(out).getall('APIC')[0].type,3)
+        from mutagen.id3 import TALB
+        changed=ID3(clips[1].path)
+        changed.add(TALB(encoding=1,text=['Another album']))
+        changed.save(clips[1].path)
+        export_mp3(self.bin,clips,out)
+        self.assertFalse(ID3(out).getall('APIC'))
 
     def test_pause_cancel(self):
         def work():
@@ -275,8 +442,11 @@ class LinkTests(unittest.TestCase):
         app=App();app.update();app.import_link();d=app.link_window
         ctrl=n.Control()
         d.launch('scan',lambda:ctrl.run([self.bin/'ffmpeg.exe','-v','error','-re','-f','lavfi','-i','sine=duration=30','-f','null','-']),ctrl)
-        app.after(350,app.close)
-        app.after(6000,app.quit)
+        deadline=app.after(6000,app.quit)
+        def close():
+            app.after_cancel(deadline)
+            app.close()
+        app.after(350,close)
         app.mainloop()
         self.assertTrue(ctrl.stop.is_set())
         self.assertFalse(ctrl.live)
@@ -311,7 +481,8 @@ class LinkTests(unittest.TestCase):
             def poll():
                 if app.busy:app.after(40,poll)
                 else:app.quit()
-            app.after(40,poll);app.after(15000,app.quit);app.mainloop()
+            app.after(40,poll);deadline=app.after(15000,app.quit);app.mainloop()
+            app.after_cancel(deadline)
             self.assertEqual([c.name for c in app.clips],[p.name for p in paths])
             self.assertTrue(all(len(c.peaks)>0 for c in app.clips))
             app.undo();self.assertFalse(app.clips)

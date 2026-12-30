@@ -1,5 +1,6 @@
 """Link analysis, bounded downloads and lossless audio remuxing."""
 import unicodedata
+from collections import OrderedDict
 import ctypes as ct
 from ctypes import wintypes as wt
 from concurrent.futures import ThreadPoolExecutor,as_completed
@@ -34,6 +35,7 @@ class Track:
     chosen:bool=True
     reason:str=''
     collection:str=''
+    album_cover:str=''
 
 def parse_link(text):
     text=text.strip()
@@ -83,6 +85,7 @@ class Control:
     def __init__(self):
         self.stop=threading.Event();self.paused=threading.Event()
         self.lock=threading.Lock();self.live={}
+        self.art_cache=CoverCache()
     def check(self):
         if self.stop.is_set():raise Stop()
     def wait(self):
@@ -192,20 +195,45 @@ def update(ctrl):
     finally:tmp.unlink(missing_ok=True)
     return release['tag_name']
 
+def best_image(images):
+    if isinstance(images,dict):images=images.get('sources') or [images]
+    if not isinstance(images,list):return ''
+    def rank(item):
+        w,h=number(item.get('width')),number(item.get('height'))
+        return (w==h and w>=320,min(w,h))
+    valid=(x for x in reversed(images) if isinstance(x,dict) and isinstance(x.get('url'),str) and x['url'])
+    return max(valid,key=rank,default={}).get('url','')
+
+def spotify_cover(item):
+    album=item.get('albumOfTrack') or item.get('album') or {}
+    if not isinstance(album,dict):album={}
+    return (best_image(item.get('coverArt')) or best_image(album.get('coverArt')) or
+            best_image((item.get('visualIdentity') or {}).get('image')) or best_image(item.get('images')))
+
 def spotify(ref,ctrl):
     raw=fetch('https://open.spotify.com/embed/'+ref,10_000_000,ctrl,['open.spotify.com'])
     m=re.search(rb'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>',raw,re.S)
     if not m:raise ValueError(tr('No public Spotify track list','Немає публічного списку Spotify'))
     entity=json.loads(m[1])['props']['pageProps']['state']['data']['entity']
-    images=entity.get('visualIdentity',{}).get('image',[]) or entity.get('coverArt',{}).get('sources',[])
-    if isinstance(images,dict):images=images.get('sources',[])
-    cover=next((x['url'] for x in images if isinstance(x,dict) and x.get('url')),'')
     items=[entity] if ref.startswith('track/') else entity.get('trackList',[])
     album=ref.startswith('album/')
-    return [Track(t['title'],t.get('subtitle') or ', '.join(a['name'] for a in t.get('artists',[])),number(t.get('duration'))/1000,'',cover,entity.get('title','') if album else '',str(entity.get('releaseDate') or '')[:4] if album else '',True,collection=entity.get('title','') if not ref.startswith('track/') else '') for t in items if t.get('title')]
+    # A playlist mosaic is not the album cover of its individual tracks.
+    cover=spotify_cover(entity) if album else ''
+    result=[]
+    for t in items:
+        if not t or not t.get('title'):continue
+        info=entity if album else t.get('albumOfTrack') or t.get('album') or {}
+        if not isinstance(info,dict):info={'name':str(info)}
+        result.append(Track(t['title'],t.get('subtitle') or ', '.join(a['name'] for a in t.get('artists',[])),
+                            number(t.get('duration'))/1000,cover=spotify_cover(t) or cover,
+                            album=info.get('name') or info.get('title') or '',year=str(info.get('releaseDate') or '')[:4],
+                            spotify=True,collection=entity.get('title','') if not ref.startswith('track/') else '',album_cover=cover))
+    return result
 
 def thumb(t):
-    return t.get('thumbnail') or next((a['url'] for a in reversed(t.get('thumbnails') or []) if a.get('url')),'')
+    images=t.get('thumbnails') or []
+    square=[a for a in images if isinstance(a,dict) and number(a.get('width'))>=320 and a.get('width')==a.get('height')]
+    return best_image(square) or t.get('thumbnail') or best_image(images)
 def artist(t):
     return t.get('artist') or t.get('channel') or t.get('uploader') or ''
 def analyse(url,bin_dir,ctrl):
@@ -222,12 +250,15 @@ def analyse(url,bin_dir,ctrl):
         items=data.get('entries',[data]);tracks=[]
         collection=(data.get('title') or '') if 'entries' in data else ''
         is_album='list=OLAK' in ref or kind=='album'
+        album_cover=thumb(data) if is_album else ''
         if is_album:collection=re.sub(r'^(?:Album|Альбом)\s*[-:–—]\s*','',collection,flags=re.I)
         for t in items:
             t=t or {};vid=t.get('id','');title=t.get('track') or t.get('title') or '—'
             ok=bool(re.fullmatch('[A-Za-z0-9_-]{11}',vid)) and t.get('availability') not in ('private','premium_only','subscriber_only','needs_auth') and title.lower() not in ('[private video]','[deleted video]') and t.get('live_status') not in ('is_live','is_upcoming')
             tracks.append(Track(title,artist(t),number(t.get('duration')),YT+vid if ok else '',thumb(t),t.get('album') or (collection if is_album else '') or '',str(t.get('release_year') or t.get('upload_date') or '')[:4],False,ok,'' if ok else tr('Unavailable','Недоступно')))
             tracks[-1].collection=collection
+            tracks[-1].album_cover=album_cover
+            tracks[-1].cover=tracks[-1].cover or album_cover
     if not tracks:raise ValueError(tr('No public tracks found','Публічних треків не знайдено'))
     if len(tracks)>LIMIT:raise ValueError(tr('Select a list of up to 500 tracks.','Вибери список до 500 треків.'))
     return tracks
@@ -290,25 +321,83 @@ def match(track,bin_dir,ctrl):
     if not url:raise ValueError(tr('No matching recording on YouTube','Не знайдено відповідної версії на YouTube'))
     return url
 
-def artwork(url,ctrl,size=480):
+class CoverCache:
+    """Share the actual JPEG between preview and saving. Bound memory for long lists."""
+    def __init__(self):
+        self.lock=threading.Lock()
+        self.images=OrderedDict()
+        self.size=0
+    def get(self,url):
+        with self.lock:
+            if url in self.images:
+                self.images.move_to_end(url)
+                return self.images[url]
+    def put(self,url,image):
+        with self.lock:
+            self.size-=len(self.images.pop(url,b''))
+            self.images[url]=image
+            self.size+=len(image)
+            while self.size>20*1024**2 or len(self.images)>128:
+                self.size-=len(self.images.popitem(last=False)[1])
+
+def artwork(url,ctrl):
     if not url:return None
+    ctrl.check()
+    cached=ctrl.art_cache.get(url)
+    if cached:return cached
     from PIL import Image,ImageOps
     try:
         data=fetch(url,4_000_000,ctrl,['ytimg.com','googleusercontent.com','ggpht.com','scdn.co','spotifycdn.com'],6)
-        with Image.open(io.BytesIO(data)) as im:
-            if im.width*im.height>16_000_000:return None
-            im.thumbnail((size,size));out=io.BytesIO()
-            im.convert('RGB').save(out,'JPEG',quality=90)
-            return out.getvalue()
+        with Image.open(io.BytesIO(data),formats=('JPEG','PNG','WEBP')) as im:
+            if im.width*im.height>16_000_000 or min(im.size)<32:return None
+            # Topic videos place square artwork in the centre of a wide frame.
+            edge=min(1000,*im.size)
+            square=ImageOps.fit(ImageOps.exif_transpose(im).convert('RGB'),(edge,edge),Image.Resampling.LANCZOS)
+            out=io.BytesIO()
+            square.save(out,'JPEG',quality=93)
+            image=out.getvalue()
+            ctrl.check()
+            ctrl.art_cache.put(url,image)
+            return image
     except Stop:raise
     except Exception:return None
 
+def track_artwork(t,data,ctrl):
+    urls=[t.cover,t.album_cover,thumb(data)] if t.spotify else [thumb(data),t.cover,t.album_cover]
+    urls.append(data.get('thumbnail'))
+    urls.extend(x.get('url') for x in reversed(data.get('thumbnails') or []) if isinstance(x,dict))
+    choices=dict.fromkeys(url for url in urls if isinstance(url,str) and url)
+    for url in list(choices)[:4]:
+        image=artwork(url,ctrl)
+        if image:return image
+
+def reusable_template(template):
+    """Only real naming patterns are preferences. Literal names belong to one queue."""
+    if not isinstance(template,str):return ''
+    try:
+        stem(template,1,Track('Track'))
+        if any(k in ('title','num') for _,k,_,_ in string.Formatter().parse(template)):
+            return template
+    except ValueError:pass
+    return ''
+
+def auto_template(tracks,preferred=''):
+    if preferred and preferred!=DEFAULT:return preferred
+    if len(tracks)!=1:return DEFAULT
+    t=tracks[0]
+    who=re.sub(r'\s*-\s*Topic$','',t.artist,flags=re.I).strip()
+    name=t.title.strip().casefold()
+    if not who or re.match(re.escape(who.casefold())+r'(?:\s*[-–—:|]|$)',name):
+        return '{title}'
+    return '{artist} - {title}'
 
 def stem(template,n,t):
     for literal,key,fmt,conv in string.Formatter().parse(template):
         if key is not None and (key not in {'num','title','artist','album','year'} or fmt or conv):
             raise ValueError(tr('Use {num}, {artist}, {album}, {year}, {title}','Доступні {num}, {artist}, {album}, {year}, {title}'))
-    value=template.format(num=f'{n:02d}',title=t.title,artist=t.artist,album=t.album,year=t.year)
+    value=template.format(num=f'{n:02d}',title=t.title,artist=re.sub(r'\s*-\s*Topic$','',t.artist,flags=re.I),album=t.album,year=t.year)
+    value=re.sub(r'[\u200b\ufeff]','',value)
+    value=re.sub(r'\.{3,}\s*$','…',value)
     value=re.sub(r'[\x00-\x1f<>:"/\\|?*]','_',value).strip(' .')[:110].rstrip(' .')
     if re.match(r'(?i)^(con|prn|aux|nul|com\d|lpt\d)(\.|$)',value):value='_'+value
     return value or f'{n:02d}'
@@ -333,16 +422,57 @@ def publish(src,dest,ctrl):
         finally:
             out.close();tmp.unlink(missing_ok=True)
 
+def embed_cover(out,cover,track,n):
+    """Write native picture fields after muxing, without changing the audio stream."""
+    from mutagen.flac import Picture,FLAC
+    from mutagen.id3 import APIC,ID3,TIT2,TPE1,TALB,TRCK,TDRC
+    from PIL import Image
+    data=cover.read_bytes()
+    ext=out.suffix.lower()
+    if ext in ('.mp3','.wav'):
+        if ext=='.mp3':
+            tags=ID3(out)
+        else:
+            from mutagen.wave import WAVE
+            wave=WAVE(out)
+            if wave.tags is None:wave.add_tags()
+            tags=wave.tags
+        for field,value in [(TIT2,track.title),(TPE1,track.artist),(TALB,track.album),(TRCK,str(n)),(TDRC,track.year)]:
+            if value:tags.add(field(encoding=1,text=[str(value).replace('\0','')[:500]]))
+        tags.delall('APIC')
+        tags.add(APIC(encoding=0,mime='image/jpeg',type=3,desc='Cover',data=data))
+        tags.update_to_v23()
+        if ext=='.mp3':tags.save(out,v2_version=3)
+        else:wave.save(v2_version=3)
+    elif ext=='.m4a':
+        from mutagen.mp4 import MP4, MP4Cover
+        audio=MP4(out)
+        audio['covr']=[MP4Cover(data,imageformat=MP4Cover.FORMAT_JPEG)]
+        audio.save()
+    elif ext in ('.opus','.ogg','.flac'):
+        pic=Picture();pic.type=3;pic.mime='image/jpeg';pic.data=data
+        with Image.open(io.BytesIO(data)) as im:
+            pic.width,pic.height=im.size
+        pic.depth=24
+        if ext=='.flac':
+            audio=FLAC(out);audio.clear_pictures();audio.add_picture(pic)
+        else:
+            import base64
+            from mutagen.oggopus import OggOpus
+            from mutagen.oggvorbis import OggVorbis
+            audio=OggOpus(out) if ext=='.opus' else OggVorbis(out)
+            audio['metadata_block_picture']=[base64.b64encode(pic.write()).decode('ascii')]
+        audio.save()
+
 def convert(bin_dir,source,track,n,fmt,ctrl,cover=None):
     probe=json.loads(ctrl.run([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_entries','stream=codec_name,bit_rate','-of','json',source]))
     stream=probe['streams'][0];codec=stream['codec_name']
     ext={'Original':{'aac':'m4a','opus':'webm','vorbis':'webm','mp3':'mp3','flac':'flac','alac':'m4a'}.get(codec,'mka'),'M4A':'m4a','Opus':'opus','FLAC':'flac','WAV':'wav'}.get(fmt,'mp3')
+    # WebM silently discards attachments. Ogg carries the same packets and a front cover.
+    if cover and ext=='webm':ext='opus' if codec=='opus' else 'ogg'
     out=source.with_name('audio.'+ext)
     args=[bin_dir/'ffmpeg.exe','-nostdin','-v','error','-y','-i',source]
-    attach=cover and ext in ('m4a','mp3','flac')
-    if attach:args+=['-i',cover]
     args+=['-map','0:a:0','-map_metadata','-1','-map_chapters','-1']
-    if attach:args+=['-map','1:v:0','-c:v','copy','-disposition:v','attached_pic']
     if fmt=='Original' or (fmt=='M4A' and codec in ('aac','alac')) or (fmt=='Opus' and codec=='opus') or (fmt=='FLAC' and codec=='flac') or (ext=='mp3' and codec=='mp3' and number(stream.get('bit_rate'))==int(fmt.split()[1])*1000):
         args+=['-c:a','copy']
     elif ext=='mp3':args+=['-c:a','libmp3lame','-b:a',fmt.split()[1]+'k']
@@ -352,26 +482,12 @@ def convert(bin_dir,source,track,n,fmt,ctrl,cover=None):
     else:args+=['-c:a','pcm_f32le','-rf64','auto']
     for key,value in dict(title=track.title,artist=track.artist,album=track.album,track=n,date=track.year).items():
         if value:args+=['-metadata',key+'='+str(value).replace('\0','')[:500]]
-    if cover and ext in ('webm','mka'):
+    if ext=='mp3':args+=['-id3v2_version','3']
+    if cover and ext=='mka':
         args+=['-attach',cover,'-metadata:s:t','mimetype=image/jpeg','-metadata:s:t','filename=cover.jpg']
     ctrl.run(args+[out],timeout=3600)
-    if cover and ext in ('opus','wav'):
-        try:
-            if ext=='opus':
-                import base64
-                from mutagen.oggopus import OggOpus
-                from mutagen.flac import Picture
-                audio=OggOpus(out);pic=Picture();pic.type=3;pic.mime='image/jpeg';pic.data=cover.read_bytes()
-                audio['metadata_block_picture']=[base64.b64encode(pic.write()).decode()];audio.save()
-            else:
-                from mutagen.wave import WAVE
-                from mutagen.id3 import APIC,TIT2,TPE1,TALB,TRCK,TDRC
-                audio=WAVE(out)
-                if audio.tags is None:audio.add_tags()
-                for field,value in [(TIT2,track.title),(TPE1,track.artist),(TALB,track.album),(TRCK,str(n)),(TDRC,track.year)]:
-                    if value:audio.tags.add(field(encoding=3,text=[value]))
-                audio.tags.add(APIC(encoding=3,mime='image/jpeg',type=3,data=cover.read_bytes()));audio.save()
-        except (ImportError,ValueError,OverflowError):pass
+    ctrl.wait()
+    if cover and ext!='mka':embed_cover(out,cover,track,n)
     return out
 
 def single_source(url):
@@ -426,13 +542,10 @@ def download(bin_dir,t,n,fmt,folder,ctrl,emit):
     src=next(x for x in folder.glob('source.*') if x.suffix.lower() in ('.webm','.m4a','.mp4','.mp3','.ogg','.opus','.flac','.mkv','.aac','.mka'))
     meta=replace(t,title=t.title if t.spotify else data.get('track') or t.title,artist=t.artist if t.spotify else artist(data) or t.artist,album=t.album or data.get('album') or '',year=t.year or str(data.get('release_year') or data.get('upload_date') or '')[:4])
     emit(tr('Processing','Обробка'),.96,0,0)
-    image=artwork((t.cover if t.spotify else '') or thumb(data) or t.cover,ctrl);cover=None
+    image=track_artwork(t,data,ctrl);cover=None
     if image:cover=folder/'cover.jpg';cover.write_bytes(image)
     ctrl.wait()
-    try:return convert(bin_dir,src,meta,n,fmt,ctrl,cover)
-    except RuntimeError:
-        if not cover:raise
-        return convert(bin_dir,src,meta,n,fmt,ctrl)
+    return convert(bin_dir,src,meta,n,fmt,ctrl,cover)
 
 def album_name(tracks):
     first=tracks[0]

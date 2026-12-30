@@ -12,3 +12,4 @@ $env:MUSICCUT_PREFS=Join-Path $base 'verify-cache\isolated\prefs.json'
 $p=Start-Process -FilePath $out -ArgumentList '--verify' -WindowStyle Hidden -PassThru -Wait
 Get-Content "$env:MUSICCUT_CACHE_ROOT\verify.txt" | Select-String '^Ran |^OK|FAIL|ERROR'
 if($p.ExitCode){throw 'Tests failed'}
+& "$base\test_launcher.ps1" -Exe $out

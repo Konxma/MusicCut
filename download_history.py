@@ -87,6 +87,8 @@ class History(tk.Toplevel):
         self.tracks.bind('<<TreeviewSelect>>',self.selected)
         self.tracks.bind('<Control-a>',self.select_all)
         self.tracks.bind('<Double-1>',self.show_details)
+        ui.bind_title_copy(self.tracks,lambda key:self.data['tracks'][int(key)-1]['title'],
+                           lambda text:self.note.configure(text=text))
         self.note=ttk.Label(root,style='Meta.TLabel',anchor='w')
         self.note.grid(row=5,column=0,sticky='ew',pady=8)
         foot=line(6)
@@ -152,7 +154,7 @@ class History(tk.Toplevel):
         if self.copying:return
         if not self.data:msg=tr('No results','Нічого не знайдено') if self.rows else tr('No downloads yet','Завантажень ще немає')
         else:
-            msg=tr('Selected','Вибрано')+f' {len(ids)}   ·   '+size_label(sum(self.files[i][1] for i in ids))+'   ·   '+tr('Ctrl / Shift to select · Double-click for details','Ctrl / Shift для вибору · Подвійний клік для деталей')
+            msg=tr('Selected','Вибрано')+f' {len(ids)}   ·   '+size_label(sum(self.files[i][1] for i in ids))+'   ·   '+tr('Ctrl / Shift to select · Ctrl+C to copy titles · Double-click for details','Ctrl / Shift для вибору · Ctrl+C копіює назви · Подвійний клік для деталей')
             if len(self.tracks.selection())==1:
                 error=self.data.get('errors',{}).get(self.tracks.selection()[0])
                 if error:msg=' '.join(error.split())[:115]
@@ -219,7 +221,7 @@ class History(tk.Toplevel):
         except Exception as e:messagebox.showerror(self.title(),str(e),parent=self);return
         d=self.owner;self.direct=False;self.close()
         d.entry.delete(0,'end');d.entry.insert(0,b.url);d.scanned=b.url
-        d.pattern.delete(0,'end');d.pattern.insert(0,b.template)
+        d.show_saved_name(b.template,b.tracks)
         d.target.current(d.destinations.index(b.target));d.parallel.set(str(b.parallel));d.fmt.set(b.fmt);d.help()
         d.tracks=b.tracks;d.previous=d.tracks;d.batch=b
         d.stats={i:(tr('Done','Готово'),1,0,0) for i in b.results}

@@ -16,7 +16,7 @@ def formats():return [(tr('Audio files and ZIP','Аудіофайли та ZIP')
 
 class App(tk.Tk):
     def __init__(self):
-        super().__init__();self.title(tr('MusicCut 1.9.5 — Audio editor','MusicCut 1.9.5 — Редактор аудіо'));self.geometry('1200x780');self.minsize(960,720);self.configure(bg=ui.BG)
+        super().__init__();self.title(tr('MusicCut 1.9.6 — Audio editor','MusicCut 1.9.6 — Редактор аудіо'));self.geometry('1200x780');self.minsize(960,720);self.configure(bg=ui.BG)
         self.bin=find_tools();self.clips=[];self.sel=-1;self.busy=False;self.scale=5;self.drag=None;self.proc=None;self.queue=[];self.playing=None
         # A cursor is independent of playback. Clip object identity keeps it attached during a reorder.
         self.cursor=None;self.play_mode='all';self.scrub=None;self.trim_before=None;self.row_drag=None;self.row_scroll_job=None;self.undo_stack=[];self.redo_stack=[]
@@ -33,7 +33,7 @@ class App(tk.Tk):
         for child in self.winfo_children():child.destroy()
         ui.palette()
         self.configure(bg=ui.BG)
-        self.title(tr('MusicCut 1.9.5 — Audio editor','MusicCut 1.9.5 — Редактор аудіо'))
+        self.title(tr('MusicCut 1.9.6 — Audio editor','MusicCut 1.9.6 — Редактор аудіо'))
         self.status.set(tr('Ready','Готово') if self.bin else tr('Set up FFmpeg','Налаштуйте FFmpeg'))
         self.build()
         self.refresh()
@@ -488,6 +488,7 @@ class App(tk.Tk):
                     if m=="mp3":export_mp3(self.bin,cs,tmp)
                     else:checked(copy_command(self.bin,cs[0],tmp) if m=='copy' else exact_command(self.bin,cs,tmp,m));out=probe(self.bin,tmp)
                     if m not in ('copy','mp3') and (out.samples!=sum(c.end-c.start for c in cs) or out.rate!=cs[0].rate or out.channels!=cs[0].channels):raise RuntimeError(tr('Sample count or audio format verification failed.','Перевірка кількості семплів або параметрів не пройшла.'))
+                    if m=='copy' and p.suffix.lower()=='.mp3':restore_mp3_art(cs,tmp)
                     os.replace(tmp,p);done.append(str(p))
                 except Exception as e:errors.append(f'{p.name}: {e}')
                 finally:
@@ -530,6 +531,9 @@ class App(tk.Tk):
         super().destroy()
 
 if __name__=='__main__':
+    # Keep the extracted runtime in use until this editor process exits.
+    marker=BASE.parent/'.complete'
+    runtime_lock=marker.open('rb') if marker.is_file() else None
     app=App()
     if len(sys.argv)>1:app.after(150,lambda:app.import_selected(sys.argv[1:]))
     app.mainloop()

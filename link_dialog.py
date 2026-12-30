@@ -31,6 +31,9 @@ class LinkDialog(tk.Toplevel):
         try:cfg=json.loads(self.conf.read_text('utf8'))
         except (OSError,ValueError):cfg={}
         if not isinstance(cfg,dict):cfg={}
+        self.preferred=net.reusable_template(cfg.get('template'))
+        self.shown_name='';self.shown_template='';self.name_tracks=()
+        self.current_track=None;self.copied_track=None;self.copy_timer=None
         self.destinations=['timeline','folder','zip','both']
         self.labels=[tr('Timeline','На доріжку'),tr('Folder','У папку'),tr('ZIP archive','ZIP-архів'),tr('Folder + timeline','Папка + доріжка')]
         self.ask=tk.BooleanVar(self,value=bool(cfg.get('ask',False)))
@@ -96,18 +99,26 @@ class LinkDialog(tk.Toplevel):
         grid=line(foot,(6,4))
         def choice(i,title,values,width,default):
             cell=ttk.Frame(grid);cell.grid(row=0,column=i,sticky='ew',padx=(0,12) if i!=3 else 0)
-            ttk.Label(cell,text=title,style='Meta.TLabel').pack(anchor='w',pady=(0,4))
+            label=ttk.Label(cell,text=title,style='Meta.TLabel',anchor='w')
+            label.pack(fill='x',pady=(0,4))
             if values:
                 box=ttk.Combobox(cell,values=values,state='readonly',width=width,style='Link.TCombobox')
                 box.current(values.index(default) if default in values else 0)
                 box.bind('<MouseWheel>',lambda e:'break')
             else:
-                box=ttk.Entry(cell,width=width,font=(ui.FONT,10));box.insert(0,default)
+                self.name_label=label
+                self.name_label.configure(width=1)
+                self.name_value=tk.StringVar(self)
+                self.auto_btn=ui.button(cell,tr('Auto','Авто'),self.reset_name,'Link.TButton',width=-1)
+                self.auto_btn.pack(side='right',padx=(5,0))
+                box=ttk.Entry(cell,width=width,font=(ui.FONT,10),textvariable=self.name_value)
             box.pack(fill='x');return box
         grid.columnconfigure(2,weight=1)
         self.fmt=choice(0,tr('Audio format','Формат аудіо'),net.FORMATS,15,cfg.get('fmt'))
         self.target=choice(1,tr('Destination','Куди зберегти'),self.labels,18,self.labels[self.destinations.index(cfg['target'])] if cfg.get('target') in self.destinations else self.labels[0])
-        self.pattern=choice(2,tr('File name','Назва файлу'),None,16,cfg.get('template',net.DEFAULT))
+        self.pattern=choice(2,tr('File name','Назва файлу'),None,16,'')
+        self.name_value.trace_add('write',self.preview_name)
+        self.pattern.bind('<Configure>',self.preview_name)
         self.parallel=choice(3,tr('Parallel','Одночасно'),['1','2','3'],7,cfg.get('jobs','3'))
         self.hint=ttk.Label(foot,style='Meta.TLabel');self.hint.pack(fill='x')
         self.fmt.bind('<<ComboboxSelected>>',self.help);self.help()
@@ -127,11 +138,53 @@ class LinkDialog(tk.Toplevel):
         for key,callback in [('<Configure>',self.paint),('<Button-1>',self.press),('<B1-Motion>',self.motion),('<ButtonRelease-1>',self.release),('<MouseWheel>',self.wheel)]:
             self.cv.bind(key,callback)
         self.cv.bind('<Control-a>',lambda e:self.select(True))
-        self.cv.bind('<Motion>',lambda e:self.cv.configure(cursor='arrow' if self.batch else 'hand2' if e.x<52 else 'fleur'))
+        self.cv.bind('<Control-KeyPress>',lambda e:self.copy_current() if ui.copy_key(e) else None)
+        self.cv.bind('<<Copy>>',lambda e:self.copy_current())
+        self.cv.bind('<Up>',lambda e:self.step_row(-1))
+        self.cv.bind('<Down>',lambda e:self.step_row(1))
+        self.cv.bind('<Motion>',self.hover)
+        self.cv.bind('<FocusOut>',self.paint)
+        self.cv.bind('<FocusIn>',self.paint)
+        self.menu=tk.Menu(self.cv,tearoff=False,bg=ui.SURFACE,fg=ui.INK,activebackground=ui.SELECTED,activeforeground=ui.INK)
+        self.menu.add_command(label=tr('Copy title','Копіювати назву'),accelerator='Ctrl+C',command=self.copy_current)
+        self.cv.bind('<Button-3>',self.popup)
         self.target.bind('<<ComboboxSelected>>',self.location)
-        self.controls=[self.ask_btn,self.location_btn,self.history_btn,self.paste_btn,self.entry,self.go,self.updater,self.all,self.none,self.fmt,self.pattern,self.parallel,self.target]
+        self.controls=[self.ask_btn,self.location_btn,self.history_btn,self.paste_btn,self.entry,self.go,self.updater,self.all,self.none,self.fmt,self.pattern,self.auto_btn,self.parallel,self.target]
         self.reset_controls();self.deiconify();self.grab_set();self.entry.focus_set()
         self.tickid=self.after(50,self.tick)
+    def show_saved_name(self,template,tracks):
+        # Render the actual name for a single song. Keep the unexpanded template
+        # separately so braces in track metadata can never become format fields.
+        self.name_tracks=tuple(tracks)
+        self.shown_template=template
+        self.shown_name=net.stem(template,1,tracks[0]) if len(tracks)==1 else template
+        self.name_value.set(self.shown_name)
+        self.pattern.xview_moveto(0)
+    def name_template(self):
+        value=self.name_value.get()
+        if value==self.shown_name and self.shown_template:return self.shown_template
+        return value.strip() or net.auto_template(self.name_tracks,self.preferred)
+    def sync_name(self,chosen,force=False):
+        if self.batch or self.active:return
+        self.auto_btn.configure(state='normal' if chosen else 'disabled')
+        if not force and tuple(chosen)==self.name_tracks:return
+        edit=self.name_value.get()
+        if not force and chosen and edit!=self.shown_name and net.reusable_template(edit):
+            self.name_tracks=tuple(chosen)
+            self.preview_name()
+            return
+        self.show_saved_name(net.auto_template(chosen,self.preferred) if chosen else '',chosen)
+    def reset_name(self):
+        self.preferred=''
+        self.sync_name([t for t in self.tracks if t.chosen and not t.reason],True)
+    def preview_name(self,*_):
+        label=tr('File name','Назва файлу')
+        if len(self.name_tracks)>1:
+            try:
+                example=net.stem(self.name_template(),1,self.name_tracks[0])
+                label=ui.elide(label+'  ·  '+example,max(155,self.name_label.winfo_width()-5),self.normal)
+            except ValueError:pass
+        self.name_label.configure(text=label)
     def location(self,event=None):
         if self.batch:folder=self.batch.dest
         elif self.ask.get():
@@ -161,6 +214,8 @@ class LinkDialog(tk.Toplevel):
         title=(self.tracks[0].collection or self.tracks[0].album) if self.tracks else ''
         self.album.configure(text=ui.elide(title,max(130,self.winfo_width()-630),self.bold))
         chosen=[t for t in self.tracks if t.chosen]
+        self.sync_name(chosen)
+        if self.current_track not in self.tracks:self.current_track=chosen[0] if chosen else None
         duration=tc(sum(t.duration for t in chosen))
         if any(not t.duration for t in chosen):duration+=' + ?'
         self.summary.set(tr('Selected','Вибрано')+f'  {len(chosen)} / {len(self.tracks)}   ·   '+duration)
@@ -174,6 +229,42 @@ class LinkDialog(tk.Toplevel):
     def wheel(self,e):
         self.yview('scroll',-int(e.delta/120)*4,'units');return 'break'
     def index(self,e):return int(self.cv.canvasy(e.y)//self.row)
+    def copy_bounds(self):
+        right=self.cv.winfo_width()-(266 if self.batch else 164)
+        return right-self.normal.measure(tr('Copy title','Копіювати назву'))-14,right+8
+    def over_copy(self,e):
+        left,right=self.copy_bounds()
+        return left<=e.x<=right and 0<=self.index(e)<len(self.tracks)
+    def hover(self,e):
+        if not 0<=self.index(e)<len(self.tracks):cursor='arrow'
+        elif self.over_copy(e) or (not self.batch and e.x<48):cursor='hand2'
+        else:cursor='arrow' if self.batch else 'fleur'
+        self.cv.configure(cursor=cursor)
+    def popup(self,e):
+        i=self.index(e)
+        if not 0<=i<len(self.tracks):return
+        self.current_track=self.tracks[i];self.cv.focus_set();self.paint()
+        self.menu.tk_popup(e.x_root,e.y_root)
+        return 'break'
+    def step_row(self,step):
+        if not self.tracks or self.drag:return 'break'
+        i=self.tracks.index(self.current_track)+step if self.current_track in self.tracks else 0
+        i=min(max(i,0),len(self.tracks)-1);self.current_track=self.tracks[i]
+        top=self.cv.canvasy(0);h=self.cv.winfo_height()
+        if i*self.row<top or (i+1)*self.row>top+h:
+            self.cv.yview_moveto(max(0,(i-2)/len(self.tracks)))
+        self.paint();return 'break'
+    def copy_current(self):
+        if self.current_track not in self.tracks:return 'break'
+        def feedback(message):
+            if self.copy_timer:self.after_cancel(self.copy_timer)
+            self.copied_track=self.current_track
+            self.copy_message=message
+            self.copy_timer=self.after(1600,self.clear_copy)
+            self.paint()
+        return ui.copy_titles(self,[self.current_track.title],feedback)
+    def clear_copy(self):
+        self.copied_track=None;self.copy_timer=None;self.paint()
     def manual_source(self,i):
         t=self.tracks[i]
         win=tk.Toplevel(self)
@@ -205,6 +296,8 @@ class LinkDialog(tk.Toplevel):
     def press(self,e):
         i=self.index(e)
         if not 0<=i<len(self.tracks):return
+        self.cv.focus_set();self.current_track=self.tracks[i];self.paint()
+        if self.over_copy(e):return self.copy_current()
         if self.batch:
             if not self.active and self.tracks[i].spotify and i+1 in self.batch.errors:return self.manual_source(i)
             if i+1 in self.batch.errors:messagebox.showwarning(self.tracks[i].title,self.batch.errors[i+1],parent=self)
@@ -226,7 +319,7 @@ class LinkDialog(tk.Toplevel):
         self.loading.add(url)
         def read():
             try:
-                data=net.artwork(url,self.art_ctrl,72)
+                data=net.artwork(url,self.art_ctrl)
                 if data:
                     from PIL import Image,ImageOps
                     im=ImageOps.fit(Image.open(io.BytesIO(data)),(42,42))
@@ -242,7 +335,8 @@ class LinkDialog(tk.Toplevel):
         first=max(0,int(c.canvasy(0)//self.row))
         for i in range(first,min(len(self.tracks),first+h//self.row+3)):
             t=self.tracks[i];y=i*self.row;mid=y+30
-            c.create_rectangle(0,y,w,y+60,fill=ui.SELECTED if self.drag and self.drag[1]==i else ui.SURFACE,outline='')
+            focused=t is self.current_track and self.focus_get()==c
+            c.create_rectangle(0,y,w,y+60,fill=ui.SELECTED if self.drag and self.drag[1]==i else ui.RAISED if focused and not self.drag else ui.SURFACE,outline='')
             c.create_line(0,y+59,w,y+59,fill=ui.LINE)
             if not self.batch:
                 c.create_rectangle(14,mid-8,30,mid+8,fill=ui.ACCENT if t.chosen else ui.BG,outline=ui.ACCENT if t.chosen else ui.MUTED)
@@ -253,9 +347,12 @@ class LinkDialog(tk.Toplevel):
                 c.create_rectangle(87,y+9,129,y+51,fill=ui.RAISED,outline='')
                 for j,n in enumerate([4,9,13,8,5]):c.create_line(98+5*j,mid-n,98+5*j,mid+n,fill=ui.ACCENT,width=2)
                 self.thumbnail(t.cover)
-            room=w-(403 if self.batch else 310)
+            left,right=self.copy_bounds()
+            room=max(70,left-150)
             c.create_text(142,y+19,anchor='w',text=ui.elide(t.title,room,self.bold),font=self.bold,fill=ui.INK)
             c.create_text(142,y+40,anchor='w',text=ui.elide(t.artist or '—',room,self.normal),font=self.normal,fill=ui.SECONDARY)
+            copy=self.copy_message if t is self.copied_track else tr('Copy title','Копіювати назву')
+            c.create_text(right-8,mid,anchor='e',text=ui.elide(copy,right-left-5,self.normal),font=self.normal,fill=ui.ACCENT)
             c.create_text(w-15,mid,anchor='e',text=tc(t.duration) if t.duration else '—',font=(ui.MONO,11),fill=ui.SECONDARY)
             if self.batch:
                 status,f,speed,eta=self.stats.get(i+1,(tr('Queued','У черзі'),0,0,0))
@@ -264,7 +361,7 @@ class LinkDialog(tk.Toplevel):
                 c.create_line(w-246,y+40,w-94,y+40,fill=ui.LINE,width=4)
                 if f:c.create_line(w-246,y+40,w-246+152*f,y+40,fill=ui.ACCENT,width=4)
             else:
-                if t.reason:c.create_text(w-87,mid,text=t.reason,anchor='e',font=self.normal,fill=ui.MUTED)
+                if t.reason:c.create_text(w-84,mid,text=ui.elide(t.reason,75,self.normal),anchor='e',font=self.normal,fill=ui.MUTED)
                 else:
                     for dy in (-4,0,4):c.create_line(w-104,mid+dy,w-91,mid+dy,fill=ui.MUTED)
 
@@ -333,7 +430,7 @@ class LinkDialog(tk.Toplevel):
             return
         chosen=[t for t in self.tracks if t.chosen and not t.reason]
         if not chosen:return
-        template=self.pattern.get().strip() or net.DEFAULT
+        template=self.name_template()
         try:net.stem(template,1,chosen[0])
         except Exception as exc:messagebox.showerror(self.title(),str(exc),parent=self);return
         target=self.destinations[self.target.current()];dest=None
@@ -349,13 +446,16 @@ class LinkDialog(tk.Toplevel):
                 dest=net.default_dest(chosen,target)
                 storage.ensure(dest.parent if target=='zip' else dest)
             self.conf.parent.mkdir(parents=True,exist_ok=True)
-            self.conf.write_text(json.dumps(dict(target=target,ask=self.ask.get(),template=template,jobs=self.parallel.get(),fmt=self.fmt.get())),'utf8')
+            if self.name_value.get()!=self.shown_name:
+                self.preferred=net.reusable_template(template)
+            self.conf.write_text(json.dumps(dict(target=target,ask=self.ask.get(),template=self.preferred,jobs=self.parallel.get(),fmt=self.fmt.get())),'utf8')
             self.batch=net.Batch(chosen,self.app.bin,self.fmt.get(),target,dest,self.parallel.get(),template,self.entry.get())
         except Exception as exc:messagebox.showerror(self.title(),str(exc),parent=self);return
         self.previous=self.tracks;self.tracks=chosen;self.stats={};self.cv.yview_moveto(0);self.count()
         self.run_batch()
     def run_batch(self):
         batch=self.batch
+        batch.ctrl.art_cache=self.art_ctrl.art_cache
         self.notice.configure(text=tr('Progress is saved automatically. Resume from Download history.','Прогрес зберігається автоматично. Продовжити можна в історії завантажень.'))
         self.launch('download',lambda:batch.run(lambda *args:self.events.put(('progress',*args))),batch.ctrl)
         self.paint()
@@ -457,6 +557,7 @@ class LinkDialog(tk.Toplevel):
     def dispose(self,accepted=False):
         self.closing=True;self.art_ctrl.cancel();self.images.shutdown(wait=False,cancel_futures=True)
         if self.tickid:self.after_cancel(self.tickid)
+        if self.copy_timer:self.after_cancel(self.copy_timer)
         if self.batch:self.batch.cleanup()
         self.app.link_window=None;self.grab_release();self.destroy()
         if getattr(self.app,'quit_after_links',False):self.app.after_idle(self.app.close)

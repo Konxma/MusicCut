@@ -1,4 +1,13 @@
-# MusicCut 1.9.5
+# MusicCut 1.9.6
+
+The Windows launcher removes older, inactive MusicCut runtimes after the new editor window opens. It skips busy folders, unrecognized files and links. Downloads, projects, history, preferences and other copies of the portable EXE stay in place.
+
+## Track names and covers
+After analysis, one selected track gets an editable Artist - Title name. Albums and playlists use numbered names by default, with a preview of the first selected file. Choose Auto to reset a manual edit. A literal name belongs to that download only. Patterns containing {title} or {num} can be reused. Resuming a queue keeps its original names.
+
+Use Copy title on a row in Import from link. You can also right-click a row or press Ctrl+C in the import list, download history or editor. History can copy multiple titles, one per line. The editor reads the embedded title and falls back to the filename without its extension.
+
+New downloads include square front artwork when available. MusicCut checks track and album images and can fall back to the video thumbnail. Artwork support varies by player, especially for WAV. Original keeps the audio packets unchanged and uses Ogg (.opus or .ogg) instead of WebM when embedding Opus or Vorbis artwork. MP3 export keeps the cover on a single cut or when the album and artist tags match across a mix.
 
 Timeline preview uses one Windows audio device with an adjustable crossfade (default 8 ms, range 0–500 ms, capped at half of each adjacent clip) at joins. Select Transition next to Fit before starting playback. Zero disables overlap. Preview is 48 kHz stereo. Exports and source files retain their existing timing and formats.
 
@@ -13,7 +22,7 @@ Album names are displayed when available and used in tags, the {album} field and
 ## Import from link
 Paste a public YouTube or YouTube Music video, album or playlist. Choose Analyze, drag rows, then download authorized audio to the timeline, folder, ZIP or both folder and timeline. Public Spotify embeds provide metadata only. The app searches YouTube for similar titles, artists and durations. Automatic matching prefers Topic channels and checks version labels and duration. Click a failed Spotify row after the batch finishes to choose a specific YouTube video, then retry. Matches can differ and Spotify may expose only part of a list. No sign-in or protected streams.
 
-Original copies compressed audio packets. FLAC and WAV cannot restore lost detail. Up to three transfers run together. Pause resumes partial transfers where supported. Retry keeps successes. Finish accepts a partial list. Ctrl+Z removes the group from the timeline while preserving source files. Timeline sources are retained under %LOCALAPPDATA%\MusicCut\Downloads for saved projects.
+Original copies compressed audio packets. FLAC and WAV cannot restore lost detail. Up to three transfers run together. Pause resumes partial transfers where supported. Retry keeps successes. Finish accepts a partial list. Ctrl+Z removes the group from the timeline while preserving source files in the selected library.
 
 Naming fields are {num}, {title}, {artist}, {album}, {year}. Existing names get a numeric suffix. The updater verifies the SHA-256 digest from the official yt-dlp GitHub release.
 
@@ -37,7 +46,7 @@ Choose English or Ukrainian and a light or dark theme in the bottom bar. Changes
 MP3 stream copy preserves original compressed frames for compatible MP3 tracks. Cuts are frame-aligned and joins may have gaps. For sample-accurate trimming choose WAV. FLAC requires compatible integer sources up to 24 bits. Closing during export waits for the file to finish.
 
 ## Running from source
-On Windows x64 install Python 3.12 with Tk and set FFMPEG_HOME to the bin directory containing ffmpeg.exe, ffprobe.exe and ffplay.exe. Run python musiccut.py from the repository root. Run python -m unittest discover for tests.
+On Windows x64 install Python 3.12 with Tk, Pillow and mutagen. Set FFMPEG_HOME to the bin directory containing ffmpeg.exe, ffprobe.exe and ffplay.exe. Run python musiccut.py from the repository root. Run python -m unittest discover for tests.
 
 ## Building a portable EXE
 Use a standard Windows Python installation with Pillow, a full Gyan FFmpeg essentials distribution with LICENSE and README.txt above bin, and .NET Framework 4.8. Run build.ps1 from the repository root in PowerShell. The launcher extracts the runtime to the current user's local application data. Review Python, Tcl/Tk and FFmpeg distribution licenses before redistributing a binary.

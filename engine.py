@@ -38,6 +38,7 @@ class Clip:
     start:int=0
     end:int=0
     peaks:list=field(default_factory=list)
+    title:str=''
     @property
     def name(self):return Path(self.path).name
     @property
@@ -46,7 +47,9 @@ class Clip:
     def length(self):return (self.end-self.start)/self.rate
 
 def probe(bin_dir,path,ctrl=None):
-    d=json.loads(checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_streams','-of','json',path],ctrl))
+    d=json.loads(checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_entries',
+                          'stream=sample_rate,channels,channel_layout,codec_name,sample_fmt,bits_per_raw_sample,bits_per_sample:stream_tags=title:format_tags=title',
+                          '-of','json',path],ctrl))
     if not d.get('streams'): raise RuntimeError(tr('No audio stream found','У файлі немає аудіо'))
     s=d['streams'][0]; rate=int(s['sample_rate']); channels=int(s['channels'])
     def integer(v):
@@ -55,7 +58,9 @@ def probe(bin_dir,path,ctrl=None):
     raw=checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_frames','-show_entries','frame=nb_samples','-of','csv=p=0',path],ctrl).decode('utf-8','replace')
     samples=sum(int(v) for line in raw.splitlines() if (v:=line.strip().split(',')[0]).isdigit())
     if samples<1:raise RuntimeError(tr('Could not count audio samples','Не вдалося визначити кількість аудіосемплів'))
-    return Clip(str(Path(path).resolve()),samples,rate,channels,s.get('channel_layout') or {1:'mono',2:'stereo'}.get(channels,f'{channels}c'),s.get('codec_name','?'),s.get('sample_fmt',''),integer(s.get('bits_per_raw_sample')) or integer(s.get('bits_per_sample')),0,samples)
+    title=next((v.strip() for part in (d.get('format',{}),s) for k,v in part.get('tags',{}).items()
+                if k.casefold()=='title' and v.strip()),'')
+    return Clip(str(Path(path).resolve()),samples,rate,channels,s.get('channel_layout') or {1:'mono',2:'stereo'}.get(channels,f'{channels}c'),s.get('codec_name','?'),s.get('sample_fmt',''),integer(s.get('bits_per_raw_sample')) or integer(s.get('bits_per_sample')),0,samples,title=title)
 
 def waveform(bin_dir,c,ctrl=None):
     raw=checked([bin_dir/'ffmpeg.exe','-v','error','-i',c.path,'-map','0:a:0','-ac','1','-ar','2000','-f','f32le','-'],ctrl)
@@ -126,6 +131,39 @@ def copy_command(bin_dir,c,out):
 def mp3_ok(cs):
     return bool(cs) and compatible(cs) and all(c.codec=='mp3' for c in cs)
 
+def restore_mp3_art(cs,out):
+    """Keep a front cover on cuts and on mixes from a single tagged album."""
+    try:
+        from mutagen import MutagenError
+        from mutagen.id3 import ID3,ID3NoHeaderError
+    except ImportError:return
+    try:
+        first=ID3(cs[0].path)
+        pictures=first.getall('APIC')
+        if not pictures:return
+        picture=next((p for p in pictures if p.type==3),next((p for p in pictures if p.type==0),None))
+        if not picture or picture.mime not in ('image/png','image/jpeg') or len(picture.data)>8*1024**2:return
+        keys=('TIT2','TPE1','TPE2','TALB','TDRC','TRCK','TPOS')
+        if len(cs)>1:
+            album=str(first.get('TALB','')).strip()
+            artist=str(first.get('TPE2') or first.get('TPE1','')).strip()
+            if not album or not artist:return
+            for c in cs[1:]:
+                other=ID3(c.path)
+                if str(other.get('TALB','')).strip()!=album or str(other.get('TPE2') or other.get('TPE1','')).strip()!=artist:return
+            keys=('TALB','TPE2') if 'TPE2' in first else ('TALB','TPE1')
+    except (MutagenError,OSError,ValueError):
+        return
+    try:tags=ID3(out)
+    except ID3NoHeaderError:tags=ID3()
+    for key in keys:
+        if key in first:tags.add(first[key])
+    picture.type=3
+    tags.delall('APIC')
+    tags.add(picture)
+    tags.update_to_v23()
+    tags.save(out,v2_version=3)
+
 def export_mp3(bin_dir,cs,out):
     import tempfile
     if not mp3_ok(cs):
@@ -146,6 +184,7 @@ def export_mp3(bin_dir,cs,out):
         manifest.write_text('\n'.join(lines)+'\n',encoding='utf8')
         checked([bin_dir/'ffmpeg.exe','-v','error','-xerror','-y','-f','concat','-safe','0','-i',manifest,
                  '-map','0:a:0','-map_metadata','-1','-c:a','copy','-f','mp3',out])
+        restore_mp3_art(cs,out)
         result=probe(bin_dir,out)
         if result.codec!='mp3' or result.rate!=cs[0].rate or result.channels!=cs[0].channels or abs(result.duration-sum(c.length for c in cs))>len(cs)*5*1152/result.rate:
             raise ValueError(tr('Could not verify MP3 duration. Try WAV.','Не вдалося перевірити тривалість MP3. Спробуйте WAV.'))
