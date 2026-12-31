@@ -46,6 +46,42 @@ def initial(parent,kind):
         messagebox.showwarning(tr('Folder unavailable','Папка недоступна'),str(exc),parent=parent)
         return str(Path.home())
 
+def timeline_path():
+    return prefs.path.parent/'timeline.json'
+
+def save_timeline(rows):
+    """An empty timeline is deliberate too. Only store references to files."""
+    target=timeline_path()
+    target.parent.mkdir(parents=True,exist_ok=True)
+    tmp=target.with_suffix(f'.{os.getpid()}.tmp')
+    try:
+        with tmp.open('w',encoding='utf8') as file:
+            json.dump(dict(version=1,clips=rows),file,ensure_ascii=False)
+            file.flush();os.fsync(file.fileno())
+        os.replace(tmp,target)
+    finally:tmp.unlink(missing_ok=True)
+
+def last_timeline():
+    from link_engine import read_history,track_url
+    try:
+        data=json.loads(timeline_path().read_text('utf8'))
+        if not isinstance(data,dict) or data.get('version')!=1 or not isinstance(data.get('clips'),list):
+            raise ValueError('Invalid timeline')
+        return data['clips']
+    except FileNotFoundError:
+        # Versions through 1.9.6 kept only download history. Recover the last
+        # completed timeline import once; do not combine unrelated albums.
+        latest=max(read_history(),key=lambda pair:pair[1]['updated'],default=None)
+        if not latest:return []
+        uid,record=latest
+        if record['target'] not in ('timeline','both') or record.get('errors'):return []
+        rows=[]
+        for i,t in enumerate(record['tracks'],1):
+            path=record['results'].get(str(i))
+            if not path:return []
+            rows.append(dict(path=path,source_url=track_url(t,record.get('url')),history_key=f'{uid}:{i}'))
+        return rows
+
 def settings(parent):
     win=tk.Toplevel(parent);win.withdraw();win.transient(parent);ui.dark_title(win)
     win.title(tr('Save location','Папка збереження'));win.resizable(False,False)

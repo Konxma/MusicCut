@@ -121,7 +121,7 @@ class LinkTests(unittest.TestCase):
             app.import_link();app.update();d=app.link_window
             d.history_btn.invoke();app.update()
             h=d.history_dialog
-            self.assertEqual(h.tree.item(h.uid,'values')[0],'Descent')
+            self.assertEqual(h.tree.item(h.uid,'values')[0],'Intro  ·  Descent')
             self.assertTrue(h.resume_btn.instate(['!disabled']))
             with patch.object(d,'run_batch'):
                 h.resume();app.update()
@@ -195,7 +195,7 @@ class LinkTests(unittest.TestCase):
             self.assertTrue(b.results[2].exists())
             h.tracks.selection_set('2');app.update()
             with patch.object(app,'import_selected') as send:
-                h.add();send.assert_called_once_with([b.results[2]])
+                h.add();send.assert_called_once_with([b.results[2]],origins=[('',b.uid+':2')])
             b.results[1].unlink()
             state,files=download_history.inspect_record(dict(n.read_history())[b.uid])
             self.assertEqual((state,list(files)),(4,[2]))
@@ -222,6 +222,200 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(n.parse_link('music.youtube.com/playlist?list=OLAKabcd')[0],'playlist')
         self.assertEqual(n.parse_link('open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy')[0],'spotify')
         with self.assertRaises(ValueError):n.stem('{title.__class__}',1,n.Track('abc'))
+
+    def test_public_links(self):
+        import sources
+        sc='https://soundcloud.com/user-name/test_song'
+        tt='https://www.tiktok.com/@example.user/video/1234567890123456789'
+        for url,expected in (('m.soundcloud.com/user-name/test_song?si=1',sc),
+                             (tt+'?is_from_webapp=1',tt),('https://soundcloud.com/author/sets/new/',
+                                                          'https://soundcloud.com/author/sets/new')):
+            self.assertEqual(n.share_url(url),expected)
+        for short,long in (('https://on.soundcloud.com/AbcDEF',sc),('https://vm.tiktok.com/abc123/',tt),
+                           ('https://vt.tiktok.com/abc123/',tt),('https://www.tiktok.com/t/AbCdef/',tt)):
+            with patch.object(sources,'redirect_location',return_value=long+'?track=1'):
+                self.assertEqual(sources.expand(*n.parse_link(short),self.c),n.parse_link(long))
+            for bad in ('https://localhost/track','https://evil.tiktok.com/@user/video/12345678',
+                        'http://soundcloud.com/user/track',short):
+                with patch.object(sources,'redirect_location',return_value=bad),self.assertRaises(ValueError):
+                    sources.expand(*n.parse_link(short),self.c)
+        for bad in ('https://www.tiktok.com.evil/@foo/video/23456789','https://soundcloud.com@local/test/sound',
+                    '//soundcloud.com/foo/bar','https://soundcloud.com/x/y/s-token','soundcloud.com/user/likes',
+                    'https://tiktok.com/music/song-1234567','soundcloud.com/x/../y','https://vm.tiktok.com/a%2fb',
+                    'https://soundcloud.com:123/artist/song','https://tiktok.com/@example'):
+            self.assertFalse(n.share_url(bad))
+        with self.assertRaises(ValueError):n.single_source(sc)
+        self.assertEqual(n.service(sc),'SoundCloud')
+        self.assertEqual(n.service(tt),'TikTok')
+        self.assertEqual(n.share_url('https://music.youtube.com/watch?v=aaaaaaaaaaa&si=123'),
+                         'https://music.youtube.com/watch?v=aaaaaaaaaaa')
+
+    def test_public_metadata_and_download_limits(self):
+        sc='https://soundcloud.com/artist/test'
+        tt='https://www.tiktok.com/@test/video/1234567890123456789'
+        base=dict(id='1234567890123456789',title='Caption',track='Piece',artists=['Music','Author'],
+                  duration=4.2,webpage_url=sc,extractor_key='Soundcloud',formats=[dict(format_id='download')])
+        with patch.object(self.c,'yt',return_value=json.dumps(base)) as req:
+            t=n.analyse(sc,self.bin,self.c)[0]
+            self.assertEqual((t.link,t.title,t.artist,t.duration),(sc,'Piece','Music, Author',4.2))
+            self.assertIn('--skip-download',req.call_args.args)
+        for changes in (dict(availability='needs_auth'),dict(has_drm=True),dict(is_live=True),
+                        dict(webpage_url='https://example.com/x/y'),dict(extractor_key='Generic'),
+                        dict(formats=[dict(format_id='http_mp3')]),dict(formats=[dict(format_id='download',has_drm=True)])):
+            with patch.object(self.c,'yt',return_value=json.dumps(dict(base,**changes))),self.assertRaises(ValueError):
+                n.analyse(sc,self.bin,self.c)
+        item=dict(base,extractor_key='TikTok',webpage_url=tt,formats=[dict(format_id='download_addr-1')])
+        with patch.object(self.c,'yt',return_value=json.dumps(item)):
+            self.assertEqual(n.analyse(tt,self.bin,self.c)[0].link,tt)
+        for changes in (dict(id='404'),dict(formats=[dict(format_id='audio'),dict(format_id='play')])):
+            with patch.object(self.c,'yt',return_value=json.dumps(dict(item,**changes))),self.assertRaises(ValueError):
+                n.analyse(tt,self.bin,self.c)
+        data=dict(title='Set',entries=[base,None,dict(base,webpage_url=sc+'-2')])
+        with patch.object(self.c,'yt',return_value=json.dumps(data)):
+            entries=n.analyse('https://soundcloud.com/artist/sets/example',self.bin,self.c)
+            self.assertEqual([t.chosen for t in entries],[True,False,True])
+            self.assertEqual(entries[2].collection,'Set')
+
+    def test_history_live_timeline_and_links(self):
+        import storage
+        urls=['https://soundcloud.com/example/one','https://soundcloud.com/example/two']
+        tracks=[n.Track(str(i),link=url,collection='Set') for i,url in enumerate(urls)]
+        b=n.Batch(tracks,self.bin,'Original','timeline',self.root/'downloads',1,n.DEFAULT,
+                  'https://soundcloud.com/example/sets/audio?si=unused')
+        with patch.object(n,'download',return_value=self.src):b.run(lambda *a:None)
+        b.cleanup()
+        app=App(persist=True);app.update()
+        try:
+            app.download_history();app.update();h=app.link_window.history_dialog
+            self.assertIn('SoundCloud',h.head.cget('text'))
+            self.assertIn('0 / 2',h.head.cget('text'))
+            self.assertEqual(h.url.get(),'https://soundcloud.com/example/sets/audio')
+            h.tracks.selection_set('2');app.update()
+            self.assertEqual(h.url.get(),urls[1])
+            with patch.object(h,'clipboard_clear'),patch.object(h,'clipboard_append') as copy:
+                h.copy_link.invoke();copy.assert_called_once_with(urls[1])
+                h.tracks.selection_set('1','2');app.update();h.copy_link.invoke()
+                copy.assert_called_with('\n'.join(urls))
+            h.tracks.selection_set('2');app.update()
+            h.import_btn.invoke();self.wait_for_import(app)
+            self.assertEqual([c.source_url for c in app.clips],urls[1:])
+            app.download_history();app.update();h=app.link_window.history_dialog
+            self.assertIn('1 / 2',h.head.cget('text'))
+            h.import_btn.invoke();self.wait_for_import(app)
+            self.assertEqual([c.source_url for c in app.clips],urls[::-1])
+            app.download_history();app.update();h=app.link_window.history_dialog
+            self.assertIn('2 / 2',h.head.cget('text'))
+            h.import_btn.invoke();app.update()
+            self.assertEqual(len(app.clips),2)
+            self.assertEqual(app.sel,1)
+            with patch.object(app.tree,'clipboard_clear'),patch.object(app.tree,'clipboard_append') as copy:
+                app.tree.focus_force();app.update()
+                app.tree.event_generate('<KeyPress>',keycode=67,state=5);app.update()
+                copy.assert_called_once_with(urls[0])
+            app.undo();app.undo()
+            self.assertEqual(storage.last_timeline(),[])
+            self.assertTrue(all(p.exists() for p in b.paths()))
+        finally:
+            if app.link_window:app.link_window.history_dialog.close()
+            app.destroy()
+
+    def wait_for_import(self,app):
+        def poll():
+            if app.busy:app.after(40,poll)
+            else:app.quit()
+        app.after(40,poll);deadline=app.after(15000,app.quit)
+        app.mainloop();app.after_cancel(deadline)
+        self.assertFalse(app.busy)
+
+    def test_upgrade_restore_and_trim(self):
+        import storage
+        links=[n.YT+'a'*11,n.YT+'b'*11]
+        tracks=[n.Track(str(i),link=link) for i,link in enumerate(links)]
+        b=n.Batch(tracks,self.bin,'Original','timeline',self.root/'songs',1,n.DEFAULT,links[0])
+        with patch.object(n,'download',return_value=self.src):b.run(lambda *a:None)
+        b.cleanup()
+        app=App(persist=True);app.update()
+        try:
+            self.assertFalse(storage.timeline_path().exists())
+            app.restore_timeline();self.wait_for_import(app)
+            self.assertEqual([c.source_url for c in app.clips],links)
+            self.assertTrue(all(c.peaks for c in app.clips))
+            app.move_clip(1,0)
+            app.start.set('00:00.123');app.end.set('00:00.654');app.bounds()
+            cuts=[(c.start,c.end) for c in app.clips]
+            self.assertGreater(cuts[0][0],0)
+        finally:app.destroy()
+        app=App(persist=True);app.update()
+        try:
+            app.restore_timeline();self.wait_for_import(app)
+            self.assertEqual([(c.start,c.end) for c in app.clips],cuts)
+            self.assertEqual([c.source_url for c in app.clips],links[::-1])
+            app.clear_btn.invoke()
+            self.assertEqual(storage.last_timeline(),[])
+            app.undo();self.assertEqual(len(app.clips),2)
+            app.remove();app.remove()
+            self.assertEqual(storage.last_timeline(),[])
+            app.restore_timeline();self.assertEqual(app.clips,[])
+        finally:app.destroy()
+
+    def test_import_clipboard_and_history_size(self):
+        old=preferences.language,preferences.theme
+        tt='https://www.tiktok.com/@music/video/1234567891234'
+        app=App();app.update()
+        try:
+            app.import_link();app.update();d=app.link_window
+            d.entry.insert(0,tt+'?tracking=unused')
+            d.tracks=[n.Track('Clip',link=tt)];d.count();d.paint();app.update()
+            with patch.object(d,'clipboard_clear'),patch.object(d,'clipboard_append') as copy:
+                d.url_btn.invoke();copy.assert_called_once_with(tt)
+                d.press(SimpleNamespace(x=d.copy_bounds()[0]+3,y=42))
+                copy.assert_called_with(tt)
+                d.cv.focus_force();app.update();d.cv.event_generate('<KeyPress>',keycode=67,state=5);app.update()
+                self.assertEqual(copy.call_count,3)
+                copy.assert_called_with(tt)
+            d.close()
+            for lang,theme in [('en','dark'),('uk','light'),('en','light'),('uk','dark')]:
+                app.appearance('language',lang);app.appearance('theme',theme)
+                app.download_history();app.update();h=app.link_window.history_dialog
+                h.geometry('850x550');app.update()
+                for widget in [h.import_btn,h.url_field,h.copy_link,h.resume_btn,h.tracks]:
+                    self.assertTrue(widget.winfo_ismapped())
+                    self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(),h.winfo_rooty()+h.winfo_height())
+                    self.assertLessEqual(widget.winfo_rootx()+widget.winfo_width(),h.winfo_rootx()+h.winfo_width())
+                h.close();app.update()
+        finally:
+            if app.link_window:app.link_window.close()
+            app.destroy()
+            preferences.language,preferences.theme=old;ui.palette()
+
+    def test_finished_download_on_close(self):
+        import storage
+        app=App(persist=True);app.update();app.import_link();d=app.link_window
+        url='https://soundcloud.com/user/test'
+        try:
+            b=d.batch=n.Batch([n.Track('Test',link=url)],self.bin,'Original','timeline',self.root/'saved',1,n.DEFAULT,url)
+            with patch.object(n,'download',return_value=self.src):b.run(lambda *a:None)
+            d.closing=True;app.quit_after_links=True
+            with patch.object(app,'close') as finish:
+                d.ended('download',None,'cancel')
+                app.update_idletasks()
+                finish.assert_called_once_with()
+            self.assertEqual(storage.last_timeline(),[dict(path=str(b.paths()[0]),source_url=url,history_key=b.uid+':1')])
+            self.assertTrue(b.paths()[0].exists())
+            self.assertIsNone(app.link_window)
+        finally:app.destroy()
+
+    def test_missing_timeline_file(self):
+        import storage
+        rows=[dict(path=str(self.src)),dict(path=str(self.root/'missing.wav')),dict(path='https://example.com/audio.mp3')]
+        storage.save_timeline(rows)
+        app=App(persist=True);app.update()
+        try:
+            app.restore_timeline();self.wait_for_import(app)
+            self.assertEqual(len(app.clips),1)
+            self.assertIn('2',app.status.get())
+            self.assertEqual(storage.last_timeline(),rows)
+        finally:app.destroy()
 
     def test_codecs(self):
         from mutagen.id3 import ID3

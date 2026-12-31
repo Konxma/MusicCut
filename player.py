@@ -1,0 +1,350 @@
+"""Independent, local listening queue. No edits or downloads are required to play it."""
+from collections import deque
+from dataclasses import replace
+from pathlib import Path
+import json
+import math
+import os
+import queue
+import random
+import threading
+import time
+
+from archive_import import AUDIO_SUFFIXES, ImportTrack, materialize_ordered
+from engine import Clip, probe
+from playback import Session
+import preferences as prefs
+from preferences import tr
+
+
+def title(c):
+    return c.title or Path(c.path).stem
+
+
+def unpack_clip(row):
+    """Only restore local audio paths and validated sample boundaries."""
+    from link_engine import share_url
+    path=Path(row['path'])
+    if (not path.is_absolute() or path.drive.startswith('\\') or '\0' in str(path)
+            or path.suffix.lower() not in AUDIO_SUFFIXES):
+        raise ValueError
+    rate,samples,start,end=(int(row[k]) for k in ('rate','samples','start','end'))
+    if not (1<=rate<=10000000 and 0<=start<end<=samples<2**56):
+        raise ValueError
+    def tag(key):
+        v=row.get(key)
+        return v[:1024] if isinstance(v,str) else ''
+    return Clip(str(path),samples,rate,2,'stereo',tag('codec'),'',0,start,end,
+                title=tag('title'),artist=tag('artist'),album=tag('album'),
+                source_url=share_url(row.get('source_url')))
+
+
+def track_key(c):
+    return (os.path.normcase(c.path),c.start,c.end,c.rate)
+
+
+class Player:
+    def __init__(self,app):
+        self.app=app
+        self.window=None
+        self.tracks=[]
+        self.current=None
+        self.offset=0.0
+        self.proc=None
+        self.volume=80
+        self.unmuted=80
+        self.repeat='off'
+        self.events=queue.SimpleQueue()
+        self.pending=deque()
+        self.loading=None
+        self.errors=set()
+        self.message=''
+        self.save_at=None
+        self.path=prefs.path.parent/'playlist.json'
+        if app.persist:self.restore()
+
+    def restore(self):
+        try:
+            d=json.loads(self.path.read_text('utf8'))
+            if not isinstance(d,dict) or d.get('version')!=1 or not isinstance(d.get('tracks'),list):return
+            self.volume=max(0,min(100,int(d.get('volume',80))))
+            self.unmuted=self.volume or 80
+            if d.get('repeat') in ('off','all','one'):self.repeat=d['repeat']
+            for i,row in enumerate(d['tracks']):
+                try:c=unpack_clip(row)
+                except (ValueError,KeyError,TypeError,OverflowError):continue
+                self.tracks.append(c)
+                if i==d.get('index'):
+                    self.current=c
+                    offset=d.get('offset')
+                    if isinstance(offset,(float,int)) and math.isfinite(offset):
+                        self.offset=min(c.length,max(0,offset))
+            if self.tracks and not self.current:self.current=self.tracks[0]
+        except FileNotFoundError:pass
+        except (OSError,ValueError,TypeError,OverflowError):
+            self.message=tr('Could not restore the queue','Не вдалося відновити чергу')
+
+    def save(self):
+        self.save_at=None
+        if not self.app.persist:return
+        fields=('path','rate','samples','start','end','codec','title','artist','album','source_url')
+        rows=[{key:getattr(c,key) for key in fields} for c in self.tracks]
+        tmp=self.path.with_suffix(f'.{os.getpid()}.tmp')
+        try:
+            self.path.parent.mkdir(parents=True,exist_ok=True)
+            tmp.write_text(json.dumps(dict(version=1,tracks=rows,index=self.index(),
+                offset=self.offset,volume=self.volume,repeat=self.repeat),ensure_ascii=False),'utf8')
+            tmp.replace(self.path)
+        except OSError:
+            self.note(tr('Could not save the queue','Не вдалося зберегти чергу'))
+            try:tmp.unlink(missing_ok=True)
+            except OSError:pass
+
+    def changed(self,rows=False):
+        self.save_at=time.monotonic()+.4
+        if self.window:
+            if rows:self.window.render()
+            self.window.refresh()
+
+    def note(self,text):
+        self.message=text
+        if self.window:self.window.note.configure(text=text)
+
+    def show(self):
+        if self.window is None:
+            from player_view import PlayerWindow
+            self.window=PlayerWindow(self)
+        self.window.deiconify()
+        self.window.lift()
+        self.window.focus_set()
+        return self
+
+    def hide(self):
+        if self.window:
+            self.window.destroy()
+            self.window=None
+
+    def index(self,track=None):
+        target=track or self.current
+        return next((i for i,c in enumerate(self.tracks) if c is target),-1)
+
+    def add_clips(self,clips):
+        # Snapshot trim points now, even if another batch is being analyzed.
+        copies=[replace(c,peaks=[]) for c in clips]
+        if self.loading:self.pending.append((copies,None))
+        else:self.append(copies)
+
+    def append(self,clips,skipped=0):
+        known={track_key(c):c for c in self.tracks}
+        count=0
+        for c in clips:
+            key=track_key(c)
+            if key not in known:
+                self.tracks.append(c)
+                known[key]=c
+                count+=1
+            elif c.source_url and not known[key].source_url:
+                known[key].source_url=c.source_url
+        if clips and not self.proc:
+            first=known[track_key(clips[0])]
+            if first is not self.current:self.current,self.offset=first,0
+        if self.proc:self.proc.order=tuple(self.tracks)
+        msg=tr(f'Added {count} to the queue',f'Додано до черги: {count}')
+        if not count and clips:msg=tr('Already in the queue','Уже в черзі')
+        if skipped:msg+=tr(f'  ·  Unavailable: {skipped}',f'  ·  Недоступно: {skipped}')
+        self.note(msg)
+        self.changed(True)
+
+    def add_files(self,items,metadata=None):
+        """History passes either one ZIP selection or a list of completed paths."""
+        if not items or not self.app.ensure():return
+        from link_engine import Control,share_url
+        items=list(items)
+        metadata=metadata if metadata is not None else [{} for _ in items]
+        if self.loading:
+            self.pending.append((items,metadata))
+            return
+        folder=self.app.bin
+        self.loading=ctrl=Control()
+        events=self.events
+        self.note(tr('Reading audio…','Читаю аудіо…'))
+        def read():
+            result=[]
+            try:
+                if isinstance(items[0],ImportTrack):
+                    paths,_=materialize_ordered(items)
+                    if len(paths)!=len(items):return
+                else:paths=items
+                for i,(path,info) in enumerate(zip(paths,metadata),1):
+                    if ctrl.stop.is_set():return
+                    events.put(('progress',i,len(items)))
+                    try:
+                        path=Path(path)
+                        if path.suffix.lower() not in AUDIO_SUFFIXES or not path.is_file():continue
+                        c=probe(folder,path,ctrl)
+                        c.source_url=share_url(info.get('url'))
+                        for field in ('title','artist','album'):
+                            if info.get(field):setattr(c,field,str(info[field]))
+                        result.append(c)
+                    except (OSError,RuntimeError,ValueError,KeyError,TypeError):continue
+            except Exception:
+                # A cancelled probe or broken archive must release the next batch.
+                if ctrl.stop.is_set():return
+            finally:
+                if not ctrl.stop.is_set():events.put(('batch',result,len(items)-len(result)))
+        threading.Thread(target=read,daemon=True,name='musiccut-playlist').start()
+
+    def set_volume(self,value):
+        self.volume=min(100,max(0,round(value)))
+        if self.volume:self.unmuted=self.volume
+        if self.proc:self.proc.volume=self.volume/100
+        self.changed()
+
+    def mute(self):
+        self.set_volume(0 if self.volume else self.unmuted)
+
+    def cycle_repeat(self):
+        self.repeat={'off':'all','all':'one','one':'off'}[self.repeat]
+        if self.proc:self.proc.repeat=self.repeat
+        self.changed()
+
+    def pause(self):
+        if self.proc:
+            c,offset=self.proc.position
+            self.proc.terminate()
+            self.proc=None
+            if self.index(c)>=0:self.current,self.offset=c,min(c.length,offset)
+            self.app.player_state(False)
+            self.changed()
+
+    def stop(self):
+        self.pause()
+        self.offset=0
+        self.changed()
+
+    def toggle(self):
+        if self.proc:self.pause()
+        elif self.current:
+            if self.offset>=self.current.length:
+                self.play(0 if self.index()==len(self.tracks)-1 and self.repeat!='one' else self.index())
+                return
+            self.play()
+
+    def play(self,index=None,offset=None,*,retry=False):
+        if not self.tracks or not self.app.ensure():return
+        self.app.player_paused=False
+        self.pause()
+        if index is not None:self.current=self.tracks[index]
+        if offset is not None:self.offset=offset
+        elif index is not None:self.offset=0
+        if not retry:
+            self.errors.clear()
+            self.note('')
+        if self.app.proc:self.app.stop()
+        if self.offset>=self.current.length:self.offset=0
+        try:
+            self.proc=Session(self.app.bin,self.tracks,self.offset,index=self.index(),
+                volume=self.volume/100,repeat=self.repeat,fade_ms=prefs.fade_ms)
+            self.app.player_state(True)
+        except OSError as e:self.note(str(e))
+        self.changed()
+
+    def seek(self,seconds):
+        if not self.current:return
+        offset=min(self.current.length,max(0,seconds))
+        if self.proc:
+            if offset<self.current.length:self.play(self.index(),offset)
+            else:self.next_track()
+        else:
+            self.offset=offset
+            self.changed()
+
+    def next_track(self,step=1):
+        if not self.tracks:return
+        self.play((self.index()+step)%len(self.tracks))
+
+    def move(self,index,delta):
+        target=index+delta
+        if not (0<=index<len(self.tracks) and 0<=target<len(self.tracks)):return
+        self.tracks.insert(target,self.tracks.pop(index))
+        if self.proc:self.proc.order=tuple(self.tracks)
+        self.changed(True)
+
+    def shuffle(self):
+        if len(self.tracks)<2:return
+        old=list(self.tracks)
+        random.shuffle(self.tracks)
+        if self.proc:
+            self.tracks.insert(0,self.tracks.pop(self.index()))
+            self.proc.order=tuple(self.tracks)
+        else:
+            if all(x is y for x,y in zip(old,self.tracks)):self.tracks.reverse()
+            self.current,self.offset=self.tracks[0],0
+        self.note(tr('Queue shuffled','Чергу перемішано'))
+        self.changed(True)
+
+    def remove(self,indices):
+        indices=set(indices)
+        if not indices:return
+        index=self.index()
+        playing=bool(self.proc)
+        if index in indices:self.pause()
+        self.tracks=[c for i,c in enumerate(self.tracks) if i not in indices]
+        if index in indices:
+            new=min(index-sum(i<index for i in indices),len(self.tracks)-1)
+            self.current=self.tracks[new] if self.tracks else None
+            self.offset=0
+        if self.proc:self.proc.order=tuple(self.tracks)
+        self.note(tr('Removed from queue','Вилучено з черги'))
+        self.changed(True)
+        if playing and index in indices and self.tracks:self.play()
+
+    def tick(self):
+        while not self.events.empty():
+            kind,a,b=self.events.get_nowait()
+            if kind=='batch':
+                self.loading=None
+                self.append(a,b)
+                while self.pending and not self.loading:
+                    items,meta=self.pending.popleft()
+                    if meta is None:self.append(items)
+                    else:self.add_files(items,meta)
+            elif kind=='progress':self.note(tr('Reading audio','Читаю аудіо')+f'  {a} / {b}')
+            elif kind=='cover' and self.window:self.window.cover_ready(a,b)
+        proc=self.proc
+        if proc:
+            c,offset=proc.position
+            if self.index(c)>=0:
+                if self.current is not c:
+                    self.errors.clear()
+                    self.save_at=time.monotonic()+.4
+                self.current,self.offset=c,min(c.length,offset)
+            if proc.returncode is not None:
+                self.proc=None
+                self.app.player_state(False)
+                if proc.error:
+                    failed=proc.failed_clip or self.current
+                    self.note(tr('Cannot play ','Не вдалося відтворити ')+title(failed))
+                    self.errors.add(id(failed))
+                    start=self.index(failed)+1
+                    if proc.failed_clip and self.repeat!='one':
+                        for i in range(start,len(self.tracks)):
+                            if id(self.tracks[i]) not in self.errors:
+                                self.play(i,retry=True)
+                                break
+                elif self.index()+1<len(self.tracks):
+                    # A track may have been appended while the final buffer drained.
+                    self.play(self.index()+1)
+                elif self.repeat!='off':
+                    self.play(0 if self.repeat=='all' else self.index())
+                else:self.note(tr('Queue finished','Черга завершилася'))
+                self.changed()
+            elif self.window:self.window.refresh()
+        if self.save_at and time.monotonic()>=self.save_at:self.save()
+
+    def close(self):
+        if self.loading:self.loading.cancel()
+        self.pending.clear()
+        self.pause()
+        self.save()
+        self.hide()

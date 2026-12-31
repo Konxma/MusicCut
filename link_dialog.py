@@ -33,7 +33,7 @@ class LinkDialog(tk.Toplevel):
         if not isinstance(cfg,dict):cfg={}
         self.preferred=net.reusable_template(cfg.get('template'))
         self.shown_name='';self.shown_template='';self.name_tracks=()
-        self.current_track=None;self.copied_track=None;self.copy_timer=None
+        self.current_track=None;self.copied_track=None;self.copy_timer=None;self.url_timer=None
         self.destinations=['timeline','folder','zip','both']
         self.labels=[tr('Timeline','На доріжку'),tr('Folder','У папку'),tr('ZIP archive','ZIP-архів'),tr('Folder + timeline','Папка + доріжка')]
         self.ask=tk.BooleanVar(self,value=bool(cfg.get('ask',False)))
@@ -68,7 +68,11 @@ class LinkDialog(tk.Toplevel):
         inp=line(pad=(10,8))
         self.go=button(inp,tr('Analyze','Аналізувати'),self.analyze,'right',True)
         self.paste_btn=button(inp,tr('Paste','Вставити'),self.paste_url,'right')
-        self.entry=ttk.Entry(inp,font=(ui.FONT,11));self.entry.pack(side='left',fill='x',expand=True,padx=(0,5))
+        self.url_btn=button(inp,tr('Copy link','Копіювати посилання'),self.copy_url,'right')
+        self.url_value=tk.StringVar(self)
+        self.entry=ttk.Entry(inp,font=(ui.FONT,11),textvariable=self.url_value);self.entry.pack(side='left',fill='x',expand=True,padx=(0,5))
+        self.url_value.trace_add('write',self.url_changed)
+        self.url_changed()
         self.entry.bind('<KeyRelease>',self.invalidate)
         self.entry.bind('<<Paste>>',lambda e:self.after_idle(self.invalidate))
         self.entry.bind('<<Cut>>',lambda e:self.after_idle(self.invalidate))
@@ -78,7 +82,7 @@ class LinkDialog(tk.Toplevel):
         self.entry.bind('<<Paste>>',self.paste_url)
         self.notice=ttk.Label(root,style='Meta.TLabel',anchor='w')
         self.notice.pack(fill='x')
-        self.notice.configure(text=tr('YouTube and YouTube Music · Spotify lists use YouTube matches','YouTube та YouTube Music · Для списків Spotify шукаємо відповідники на YouTube'))
+        self.notice.configure(text='YouTube · YouTube Music · SoundCloud · TikTok · Spotify → YouTube')
         foot=ttk.Frame(root);foot.pack(side='bottom',fill='x')
         action=ttk.Frame(foot);action.pack(side='bottom',fill='x',pady=(11,0))
         self.start=button(action,tr('Download','Завантажити'),self.begin,'right',True)
@@ -138,15 +142,17 @@ class LinkDialog(tk.Toplevel):
         for key,callback in [('<Configure>',self.paint),('<Button-1>',self.press),('<B1-Motion>',self.motion),('<ButtonRelease-1>',self.release),('<MouseWheel>',self.wheel)]:
             self.cv.bind(key,callback)
         self.cv.bind('<Control-a>',lambda e:self.select(True))
-        self.cv.bind('<Control-KeyPress>',lambda e:self.copy_current() if ui.copy_key(e) else None)
+        self.cv.bind('<Control-KeyPress>',lambda e:self.copy_current(link=bool(e.state&1)) if ui.copy_key(e) else None)
         self.cv.bind('<<Copy>>',lambda e:self.copy_current())
         self.cv.bind('<Up>',lambda e:self.step_row(-1))
         self.cv.bind('<Down>',lambda e:self.step_row(1))
         self.cv.bind('<Motion>',self.hover)
+        self.cv.hover_space=self.row_space
         self.cv.bind('<FocusOut>',self.paint)
         self.cv.bind('<FocusIn>',self.paint)
         self.menu=tk.Menu(self.cv,tearoff=False,bg=ui.SURFACE,fg=ui.INK,activebackground=ui.SELECTED,activeforeground=ui.INK)
         self.menu.add_command(label=tr('Copy title','Копіювати назву'),accelerator='Ctrl+C',command=self.copy_current)
+        self.menu.add_command(label=tr('Copy link','Копіювати посилання'),accelerator='Ctrl+Shift+C',command=lambda:self.copy_current(True))
         self.cv.bind('<Button-3>',self.popup)
         self.target.bind('<<ComboboxSelected>>',self.location)
         self.controls=[self.ask_btn,self.location_btn,self.history_btn,self.paste_btn,self.entry,self.go,self.updater,self.all,self.none,self.fmt,self.pattern,self.auto_btn,self.parallel,self.target]
@@ -231,10 +237,12 @@ class LinkDialog(tk.Toplevel):
     def index(self,e):return int(self.cv.canvasy(e.y)//self.row)
     def copy_bounds(self):
         right=self.cv.winfo_width()-(266 if self.batch else 164)
-        return right-self.normal.measure(tr('Copy title','Копіювати назву'))-14,right+8
+        width=max(self.normal.measure(t) for t in (tr('Copy title','Копіювати назву'),tr('Copy link','Копіювати посилання')))
+        return right-width-14,right+8
     def over_copy(self,e):
         left,right=self.copy_bounds()
-        return left<=e.x<=right and 0<=self.index(e)<len(self.tracks)
+        i=self.index(e)
+        return left<=e.x<=right and 0<=i<len(self.tracks)
     def hover(self,e):
         if not 0<=self.index(e)<len(self.tracks):cursor='arrow'
         elif self.over_copy(e) or (not self.batch and e.x<48):cursor='hand2'
@@ -254,14 +262,25 @@ class LinkDialog(tk.Toplevel):
         if i*self.row<top or (i+1)*self.row>top+h:
             self.cv.yview_moveto(max(0,(i-2)/len(self.tracks)))
         self.paint();return 'break'
-    def copy_current(self):
+    def url_changed(self,*args):
+        self.url_btn.configure(text=tr('Copy link','Копіювати посилання'),state='normal' if net.share_url(self.url_value.get()) else 'disabled')
+    def copy_url(self):
+        def feedback(msg):
+            if self.url_timer:self.after_cancel(self.url_timer)
+            self.url_btn.configure(text=msg)
+            self.url_timer=self.after(1600,self.url_changed)
+        return ui.copy_links(self,[net.share_url(self.entry.get())],feedback)
+    def copy_current(self,link=False):
         if self.current_track not in self.tracks:return 'break'
         def feedback(message):
             if self.copy_timer:self.after_cancel(self.copy_timer)
             self.copied_track=self.current_track
+            self.copied_link=link
             self.copy_message=message
             self.copy_timer=self.after(1600,self.clear_copy)
             self.paint()
+        if link:
+            return ui.copy_links(self,[net.track_url(vars(self.current_track),self.entry.get())],feedback)
         return ui.copy_titles(self,[self.current_track.title],feedback)
     def clear_copy(self):
         self.copied_track=None;self.copy_timer=None;self.paint()
@@ -293,11 +312,18 @@ class LinkDialog(tk.Toplevel):
         ui.button(box,tr('Cancel','Скасувати'),close).pack(side='right',padx=6)
         win.protocol('WM_DELETE_WINDOW',close);win.bind('<Escape>',lambda e:close())
         win.bind('<Return>',lambda e:save());win.grab_set();field.focus_set()
+    def row_space(self,x,y):
+        from types import SimpleNamespace
+        event=SimpleNamespace(x=x,y=y)
+        if not self.over_copy(event):event.x=12
+        self.press(event)
     def press(self,e):
         i=self.index(e)
         if not 0<=i<len(self.tracks):return
         self.cv.focus_set();self.current_track=self.tracks[i];self.paint()
-        if self.over_copy(e):return self.copy_current()
+        if self.over_copy(e):
+            wants_link=self.cv.canvasy(e.y)%self.row>=30 and bool(net.track_url(vars(self.current_track),self.entry.get()))
+            return self.copy_current(wants_link)
         if self.batch:
             if not self.active and self.tracks[i].spotify and i+1 in self.batch.errors:return self.manual_source(i)
             if i+1 in self.batch.errors:messagebox.showwarning(self.tracks[i].title,self.batch.errors[i+1],parent=self)
@@ -351,8 +377,12 @@ class LinkDialog(tk.Toplevel):
             room=max(70,left-150)
             c.create_text(142,y+19,anchor='w',text=ui.elide(t.title,room,self.bold),font=self.bold,fill=ui.INK)
             c.create_text(142,y+40,anchor='w',text=ui.elide(t.artist or '—',room,self.normal),font=self.normal,fill=ui.SECONDARY)
-            copy=self.copy_message if t is self.copied_track else tr('Copy title','Копіювати назву')
-            c.create_text(right-8,mid,anchor='e',text=ui.elide(copy,right-left-5,self.normal),font=self.normal,fill=ui.ACCENT)
+            copy=self.copy_message if t is self.copied_track and not self.copied_link else tr('Copy title','Копіювати назву')
+            link=net.track_url(vars(t),self.entry.get())
+            c.create_text(right-8,y+19 if link else mid,anchor='e',text=ui.elide(copy,right-left-5,self.normal),font=self.normal,fill=ui.ACCENT)
+            if link:
+                label=self.copy_message if t is self.copied_track and self.copied_link else tr('Copy link','Копіювати посилання')
+                c.create_text(right-8,y+41,anchor='e',text=ui.elide(label,right-left-5,self.normal),font=self.normal,fill=ui.ACCENT)
             c.create_text(w-15,mid,anchor='e',text=tc(t.duration) if t.duration else '—',font=(ui.MONO,11),fill=ui.SECONDARY)
             if self.batch:
                 status,f,speed,eta=self.stats.get(i+1,(tr('Queued','У черзі'),0,0,0))
@@ -390,6 +420,7 @@ class LinkDialog(tk.Toplevel):
     def control_key(self,event):
         # Windows virtual key codes are independent of the active keyboard layout.
         if event.keycode==86 or event.keysym.lower()=='v':return self.paste_url()
+        if ui.copy_key(event) and not self.entry.selection_present():return self.copy_url()
         if event.keycode==65:
             self.entry.selection_range(0,'end')
             return 'break'
@@ -513,7 +544,12 @@ class LinkDialog(tk.Toplevel):
     def ended(self,mode,result,error):
         self.worker=None;self.active='';self.bar.stop();self.bar.configure(mode='determinate',value=0)
         self.pause.pack_forget();self.cancel.configure(state='normal')
-        if self.closing:self.dispose();return
+        if self.closing:
+            # A download may have finished between the final progress event and closing the dialog.
+            b=self.batch
+            if mode=='download' and b and b.target in ('timeline','both') and len(b.results)==len(b.tracks):
+                self.complete();return
+            self.dispose();return
         if error or self.ctrl.stop.is_set():
             if self.batch:
                 self.batch.cleanup();self.batch=None;self.tracks=self.previous;self.stats={}
@@ -548,7 +584,10 @@ class LinkDialog(tk.Toplevel):
         paths=b.paths();timeline=b.target in ('timeline','both')
         note=str(b.zipfile or b.dest)
         self.dispose(accepted=True)
-        if timeline and paths:self.app.import_paths([(p,None) for p in paths])
+        if timeline and paths:
+            origins=[(net.track_url(vars(b.tracks[i-1]),b.url),f'{b.uid}:{i}') for i in sorted(b.results)]
+            if getattr(self.app,'quit_after_links',False):self.app.checkpoint_import(paths,origins)
+            else:self.app.import_paths([(p,None) for p in paths],origins=origins)
         if not timeline:self.app.status.set(tr('Saved','Збережено')+f': {len(paths)} · {note}')
     def close(self):
         self.closing=True
@@ -558,6 +597,7 @@ class LinkDialog(tk.Toplevel):
         self.closing=True;self.art_ctrl.cancel();self.images.shutdown(wait=False,cancel_futures=True)
         if self.tickid:self.after_cancel(self.tickid)
         if self.copy_timer:self.after_cancel(self.copy_timer)
+        if self.url_timer:self.after_cancel(self.url_timer)
         if self.batch:self.batch.cleanup()
         self.app.link_window=None;self.grab_release();self.destroy()
         if getattr(self.app,'quit_after_links',False):self.app.after_idle(self.app.close)

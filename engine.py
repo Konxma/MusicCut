@@ -39,6 +39,10 @@ class Clip:
     end:int=0
     peaks:list=field(default_factory=list)
     title:str=''
+    source_url:str=''
+    history_key:str=''
+    artist:str=''
+    album:str=''
     @property
     def name(self):return Path(self.path).name
     @property
@@ -48,7 +52,7 @@ class Clip:
 
 def probe(bin_dir,path,ctrl=None):
     d=json.loads(checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_entries',
-                          'stream=sample_rate,channels,channel_layout,codec_name,sample_fmt,bits_per_raw_sample,bits_per_sample:stream_tags=title:format_tags=title',
+                          'stream=sample_rate,channels,channel_layout,codec_name,sample_fmt,bits_per_raw_sample,bits_per_sample:stream_tags=title,artist,album,album_artist:format_tags=title,artist,album,album_artist',
                           '-of','json',path],ctrl))
     if not d.get('streams'): raise RuntimeError(tr('No audio stream found','У файлі немає аудіо'))
     s=d['streams'][0]; rate=int(s['sample_rate']); channels=int(s['channels'])
@@ -58,9 +62,10 @@ def probe(bin_dir,path,ctrl=None):
     raw=checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_frames','-show_entries','frame=nb_samples','-of','csv=p=0',path],ctrl).decode('utf-8','replace')
     samples=sum(int(v) for line in raw.splitlines() if (v:=line.strip().split(',')[0]).isdigit())
     if samples<1:raise RuntimeError(tr('Could not count audio samples','Не вдалося визначити кількість аудіосемплів'))
-    title=next((v.strip() for part in (d.get('format',{}),s) for k,v in part.get('tags',{}).items()
-                if k.casefold()=='title' and v.strip()),'')
-    return Clip(str(Path(path).resolve()),samples,rate,channels,s.get('channel_layout') or {1:'mono',2:'stereo'}.get(channels,f'{channels}c'),s.get('codec_name','?'),s.get('sample_fmt',''),integer(s.get('bits_per_raw_sample')) or integer(s.get('bits_per_sample')),0,samples,title=title)
+    tags={k.casefold():v.strip() for part in (s,d.get('format',{})) for k,v in part.get('tags',{}).items()
+          if isinstance(v,str) and v.strip()}
+    return Clip(str(Path(path).resolve()),samples,rate,channels,s.get('channel_layout') or {1:'mono',2:'stereo'}.get(channels,f'{channels}c'),s.get('codec_name','?'),s.get('sample_fmt',''),integer(s.get('bits_per_raw_sample')) or integer(s.get('bits_per_sample')),0,samples,
+                title=tags.get('title',''),artist=tags.get('artist') or tags.get('album_artist',''),album=tags.get('album',''))
 
 def waveform(bin_dir,c,ctrl=None):
     raw=checked([bin_dir/'ffmpeg.exe','-v','error','-i',c.path,'-map','0:a:0','-ac','1','-ar','2000','-f','f32le','-'],ctrl)

@@ -72,12 +72,30 @@ def blend(tail,head,frames=BLEND):
         for j in (2*i,2*i+1):a[j]+=(b[j]-a[j])*w
     return tail[:-n*FRAME]+a.tobytes(),head[n*FRAME:]
 
+def gain(data,previous,target):
+    """Scale stereo float PCM in the player only. Ramp changes over at most 5 ms."""
+    if previous==target==1:return data
+    if previous==target==0:return bytes(len(data))
+    samples=array.array('f',data)
+    frames=min(len(samples)//2,RATE//200) if previous!=target else 0
+    for i in range(frames):
+        level=previous+(target-previous)*(i+1)/frames
+        samples[2*i]*=level
+        samples[2*i+1]*=level
+    if target!=1:
+        for i in range(frames*2,len(samples)):samples[i]*=target
+    return samples.tobytes()
+
 class Session:
-    def __init__(self,folder,clips,offset,output=WaveOutput,fade_ms=DEFAULT_FADE):
+    def __init__(self,folder,clips,offset,output=WaveOutput,fade_ms=DEFAULT_FADE,
+                 *,volume=None,repeat='off',index=0):
         self.fade=RATE*min(MAX_FADE,max(0,fade_ms))//1000
         self.folder=folder
         self.order=tuple(clips)
-        self.position=(clips[0],offset)
+        self.position=(clips[index],offset)
+        self.volume=volume
+        self.repeat=repeat
+        self.failed_clip=None
         self.cancel=threading.Event()
         self.children=set()
         self.lock=threading.Lock()
@@ -88,7 +106,13 @@ class Session:
 
     def following(self,c):
         order=self.order
-        return next((order[i+1] for i,item in enumerate(order[:-1]) if item is c),None)
+        if self.repeat=='one':return c
+        for i,item in enumerate(order):
+            if item is c:
+                if i+1<len(order):return order[i+1]
+                if self.repeat=='all':return order[0]
+                break
+        return None
 
     def open(self,c,offset):
         p=subprocess.Popen(decode_command(self.folder,c,offset),creationflags=FLAGS,
@@ -119,7 +143,9 @@ class Session:
             # Keep at most half of short clips for each join.
             fade=min(self.fade,int((c.length-offset)*RATE/2))
             data=proc.stdout.read(max(BLOCK,fade)*FRAME)
-            if not data:raise OSError('Empty audio: '+c.name)
+            if not data:
+                self.failed_clip=c
+                raise OSError('Empty audio: '+c.name)
             if tail:
                 original=len(data)
                 mixed,data=blend(tail,data,min(prevfade,fade))
@@ -143,7 +169,9 @@ class Session:
                     pos+=BLOCK/RATE
                     data=data[BLOCK*FRAME:]
             if self.cancel.is_set():return
-            if proc.wait()!=0:raise OSError('Decode failed: '+c.name)
+            if proc.wait()!=0:
+                self.failed_clip=c
+                raise OSError('Decode failed: '+c.name)
             self.retire(proc)
             nxt=self.following(c)
             if ahead and nxt is not future:self.retire(ahead);ahead=None
@@ -165,16 +193,26 @@ class Session:
                         self.position=(clip,offset)
                     if len(device.pending)<limit:return
                     self.cancel.wait(.004)
+            level=self.volume
             for data,c,pos in self.blocks():
-                drain(18)
+                drain(7 if level is not None else 18)
                 if self.cancel.is_set():break
+                if level is not None:
+                    target=max(0,min(1,self.volume))
+                    data=gain(data,level,target)
+                    level=target
                 device.write(data,c,pos)
                 last=c
             if not self.cancel.is_set():
                 drain(1)
                 self.position=(last,last.length)
         except Exception as exc:
-            if not self.cancel.is_set():self.error=str(exc)
+            if not self.cancel.is_set():
+                self.error=str(exc)
+                # Let the current track finish before skipping a bad next file.
+                if device and self.failed_clip is not None:
+                    try:drain(1)
+                    except OSError:pass
         finally:
             try:
                 if device:device.close()

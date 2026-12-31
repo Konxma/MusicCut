@@ -26,7 +26,7 @@ def palette():
 palette()
 FONT='Segoe UI'; MONO='Consolas'
 
-def copy_titles(widget,titles,feedback):
+def copy_titles(widget,titles,feedback,links=False):
     if not titles:return 'break'
     try:
         widget.clipboard_clear()
@@ -34,28 +34,99 @@ def copy_titles(widget,titles,feedback):
     except tk.TclError:
         feedback(tr('Clipboard busy. Try again.','Буфер обміну зайнятий. Спробуй ще раз.'))
     else:
-        feedback(tr('Copied','Скопійовано') if len(titles)==1 else
-                 tr('Titles copied','Назви скопійовано')+f' · {len(titles)}')
+        if links:feedback(tr('Link copied','Посилання скопійовано') if len(titles)==1 else
+                          tr('Links copied','Посилання скопійовано')+f' · {len(titles)}')
+        else:feedback(tr('Copied','Скопійовано') if len(titles)==1 else
+                      tr('Titles copied','Назви скопійовано')+f' · {len(titles)}')
     return 'break'
+
+def copy_links(widget,links,feedback):
+    clean=list(dict.fromkeys(url for url in links if url))
+    if not clean:
+        feedback(tr('No source link for this track','Для цього треку немає посилання'))
+        return 'break'
+    return copy_titles(widget,clean,feedback,links=True)
 
 def copy_key(e):
     return e.keycode==67 or e.keysym.lower() in ('c','cyrillic_es')
 
-def bind_title_copy(tree,get_title,feedback):
-    def copy():
+def bind_title_copy(tree,get_title,feedback,get_url=None,add_player=None):
+    def copy(link=False):
+        if link and get_url:return copy_links(tree,[get_url(key) for key in tree.selection()],feedback)
         return copy_titles(tree,[get_title(key) for key in tree.selection()],feedback)
     menu=tk.Menu(tree,tearoff=False,bg=SURFACE,fg=INK,activebackground=SELECTED,activeforeground=INK)
     menu.add_command(label=tr('Copy title','Копіювати назву'),accelerator='Ctrl+C',command=copy)
+    if get_url:menu.add_command(label=tr('Copy link','Копіювати посилання'),accelerator='Ctrl+Shift+C',command=lambda:copy(True))
+    if add_player:menu.add_command(label=tr('Add to player','Додати до плеєра'),command=add_player)
     def popup(event):
         row=tree.identify_row(event.y)
         if not row:return
         tree.focus_set()
         if row not in tree.selection():tree.selection_set(row)
+        if get_url:menu.entryconfigure(1,state='normal' if any(get_url(k) for k in tree.selection()) else 'disabled')
         menu.tk_popup(event.x_root,event.y_root)
         return 'break'
     tree.bind('<Button-3>',popup)
-    tree.bind('<Control-KeyPress>',lambda e:copy() if copy_key(e) else None)
+    tree.bind('<Control-KeyPress>',lambda e:copy(e.state&1) if copy_key(e) else None)
     tree.bind('<<Copy>>',lambda e:copy())
+
+def install_space(app):
+    """Route plain Space before Tk's focused button can invoke a second command."""
+    import time
+    tag='MusicCutSpace'
+    def mapped(e):
+        w=e.widget
+        if isinstance(w,tk.Misc) and tag not in w.bindtags():w.bindtags((tag,)+w.bindtags())
+    def release(e):
+        app.space_down=0
+    def press(e):
+        if e.state & (1|4|8|0x20000):return
+        focus=e.widget
+        if isinstance(focus,(ttk.Entry,tk.Entry,tk.Text,tk.Spinbox)) and str(focus.cget('state'))=='normal':
+            return
+        parent=focus.winfo_toplevel()
+        px,py=parent.winfo_pointerxy()
+        try:target=parent.winfo_containing(px,py)
+        except (KeyError,tk.TclError):return
+        now=time.monotonic()
+        held=app.space_down and now-app.space_down<1.2
+        app.space_down=now
+        if held:return 'break'
+        if target is not None and target.winfo_toplevel() is parent:
+            x,y=px-target.winfo_rootx(),py-target.winfo_rooty()
+            if isinstance(target,ttk.Widget) and target.instate(['disabled']):return 'break'
+            if hasattr(target,'hover_space'):
+                target.hover_space(x,y)
+                return 'break'
+            if isinstance(target,(ttk.Button,ttk.Checkbutton,ttk.Radiobutton,tk.Button,tk.Checkbutton,tk.Radiobutton)):
+                target.invoke()
+                return 'break'
+            if isinstance(target,ttk.Treeview):
+                key=target.identify_row(y)
+                if key:
+                    target.selection_set(key)
+                    target.focus(key)
+                    target.focus_set()
+                    return 'break'
+            if isinstance(target,ttk.Combobox):
+                target.focus_set()
+                target.event_generate('<Down>')
+                return 'break'
+            if isinstance(target,ttk.Scale):
+                start,end=target.coords(float(target['from']))[0],target.coords(float(target['to']))[0]
+                if start!=end:target.set(float(target['from'])+(float(target['to'])-float(target['from']))*max(0,min(1,(x-start)/(end-start))))
+                return 'break'
+        if parent is app:
+            app.space(e)
+            return 'break'
+        if app.player and parent is app.player.window:
+            app.player.toggle()
+            return 'break'
+        # Preserve native keyboard activation in other dialogs.
+    app.space_down=0
+    app.bind_all('<Map>',mapped,add='+')
+    app.bind_class(tag,'<KeyPress-space>',press)
+    app.bind_class(tag,'<KeyRelease-space>',release)
 
 def dark_title(window):
     import ctypes
@@ -225,6 +296,11 @@ def build(app):
     app.settings_btn=button(top,tr('FFmpeg settings','FFmpeg'),app.configure_ffmpeg,'Quiet.TButton');app.settings_btn.pack(side='right')
     app.save_btn=button(top,tr('Save project','Зберегти проєкт'),app.save_project,'Quiet.TButton');app.save_btn.pack(side='right',padx=(0,8))
     app.open_btn=button(top,tr('Open project','Відкрити проєкт'),app.open_project,'Quiet.TButton');app.open_btn.pack(side='right')
+    from player_view import icons
+    app.transport_icons=icons(app)
+    app.player_btn=button(top,tr('Player','Плеєр'),app.open_player,'Choice.TButton',width=-1,
+                          image=app.transport_icons['player'],compound='left')
+    app.player_btn.pack(side='left',padx=(12,0))
     line(app)
 
     # Compact tool row: import, transport and export are in one reading order.
@@ -236,7 +312,7 @@ def build(app):
     app.link_btn.pack(side='left',padx=(7,0))
     tk.Frame(controls,bg=LINE,width=1,height=28).pack(side='left',padx=12)
     app.play_btn=button(controls,tr('Play timeline','Слухати доріжку'),app.play_timeline);app.play_btn.pack(side='left')
-    app.stop_btn=button(controls,tr('Stop','Стоп'),app.stop,width=5);app.stop_btn.pack(side='left',padx=(8,0))
+    app.stop_btn=button(controls,tr('Stop','Стоп'),app.stop_audio,width=5);app.stop_btn.pack(side='left',padx=(8,0))
     app.export_all_btn=button(controls,tr('Export mix','Експорт доріжки'),lambda:app.export_dialog(False),'Primary.TButton');app.export_all_btn.pack(side='right')
     app.total=ttk.Label(controls,text='00:00.000',style='Time.TLabel');app.total.pack(side='right',padx=(8,16))
     app.count=ttk.Label(controls,text=tr('Tracks: 0','Треків: 0'),style='Meta.TLabel');app.count.pack(side='right')
@@ -276,6 +352,7 @@ def build(app):
     ttk.Label(heading,text=tr('Timeline','Часова доріжка'),style='Section.TLabel').pack(side='left')
     app.position_label=ttk.Label(heading,text=tr('Position 00:00.000','Позиція 00:00.000'),style='SmallTime.TLabel');app.position_label.pack(side='right')
     app.cv=tk.Canvas(tl,bg=TIMELINE,height=110,highlightthickness=0,cursor='arrow');app.cv.grid(row=1,column=0,sticky='nsew',padx=12)
+    app.cv.hover_space=app.space_wave
     scroll=ttk.Scrollbar(tl,orient='horizontal',command=app.cv.xview);scroll.grid(row=2,column=0,sticky='ew',padx=12)
     app.cv.configure(xscrollcommand=scroll.set)
     app.cv.bind('<Configure>',lambda e:app.draw());app.cv.bind('<Button-1>',app.press);app.cv.bind('<B1-Motion>',app.move);app.cv.bind('<ButtonRelease-1>',app.release);app.cv.bind('<Motion>',app.hover);app.cv.bind('<MouseWheel>',lambda e:app.cv.xview_scroll(-int(e.delta/120)*3,'units'))
@@ -296,7 +373,10 @@ def build(app):
     ls=ttk.Frame(lower,padding=(16,12));ls.grid(row=0,column=0,sticky='nsew')
     tk.Frame(lower,bg=LINE,width=1).grid(row=0,column=1,sticky='ns')
     ed=ttk.Frame(lower,padding=(16,12));ed.grid(row=0,column=2,sticky='nsew')
-    h=ttk.Frame(ls);h.pack(fill='x',pady=(0,8));ttk.Label(h,text=tr('Tracks','Треки'),style='Section.TLabel').pack(side='left');ttk.Label(h,text=tr('Drag to reorder','Перетягніть для зміни порядку'),style='Meta.TLabel').pack(side='right')
+    h=ttk.Frame(ls);h.pack(fill='x',pady=(0,8));ttk.Label(h,text=tr('Tracks','Треки'),style='Section.TLabel').pack(side='left')
+    app.clear_btn=button(h,tr('Clear timeline','Очистити доріжку'),app.clear_timeline,'Choice.TButton',width=-1)
+    app.clear_btn.pack(side='right',padx=(12,0))
+    ttk.Label(h,text=tr('Drag to reorder','Перетягніть для зміни порядку'),style='Meta.TLabel').pack(side='right')
     table=ttk.Frame(ls);table.pack(fill='both',expand=True)
     app.tree=ttk.Treeview(table,columns=('name','time','format'),show='headings',height=3,selectmode='browse')
     app.tree.heading('name',text=tr('Title','Назва'),anchor='w');app.tree.heading('time',text=tr('Duration','Тривалість'),anchor='e');app.tree.heading('format',text=tr('Format','Формат'),anchor='w')
@@ -306,9 +386,19 @@ def build(app):
     def track_title(key):
         clip=app.clips[int(key)]
         return clip.title or Path(clip.name).stem
-    bind_title_copy(app.tree,track_title,app.status.set)
+    bind_title_copy(app.tree,track_title,app.status.set,lambda key:app.clips[int(key)].source_url,app.to_player)
+    def listen_row(x,y):
+        key=app.tree.identify_row(y)
+        if key and app.shortcut_allowed(True):
+            i=int(key)
+            if app.proc and app.proc.position[0] is app.clips[i]:app.stop()
+            else:app.select(i);app.play_selected()
+        elif not key:app.space(None)
+    app.tree.hover_space=listen_row
     order=ttk.Frame(ls);order.pack(fill='x',pady=(8,0));app.up_btn=button(order,tr('Move up','Раніше'),lambda:app.reorder(-1));app.up_btn.pack(side='left');app.down_btn=button(order,tr('Move down','Пізніше'),lambda:app.reorder(1));app.down_btn.pack(side='left',padx=8);app.remove_btn=button(order,tr('Remove','Видалити'),app.remove,'Danger.TButton');app.remove_btn.pack(side='right')
 
+    app.enqueue_btn=button(order,tr('To player','У плеєр'),app.to_player,width=-1)
+    app.enqueue_btn.pack(side='left')
     eh=ttk.Frame(ed);eh.pack(fill='x');ttk.Label(eh,text=tr('Trim track','Обрізання треку'),style='Section.TLabel').pack(side='left');app.clip_length=ttk.Label(eh,text='—',style='SmallTime.TLabel');app.clip_length.pack(side='right')
     app.clip_name=tk.StringVar(value=tr('Select a track','Оберіть трек'));app.info=tk.StringVar(value='');app.name_label=ttk.Label(ed,textvariable=app.clip_name,font=('Segoe UI Semibold',11));app.name_label.pack(anchor='w',pady=(8,2));ttk.Label(ed,textvariable=app.info,style='Meta.TLabel').pack(anchor='w')
     form=ttk.Frame(ed);form.pack(fill='x',pady=(10,0));form.columnconfigure(0,weight=1,uniform='times');form.columnconfigure(1,weight=1,uniform='times')
@@ -352,8 +442,13 @@ def update_fields(app):
 def update_actions(app):
     if not hasattr(app,'export_clip_btn'):return
     selected=0<=app.sel<len(app.clips) and not app.busy;has=bool(app.clips) and not app.busy
+    app.clear_btn.configure(state='normal' if has else 'disabled')
+    app.enqueue_btn.configure(state='normal' if selected else 'disabled')
+    if app.player and app.player.window:app.player.window.refresh()
     for widget,enabled in ((app.undo_btn,bool(app.undo_stack) and not app.busy),(app.redo_btn,bool(app.redo_stack) and not app.busy),(app.add,not app.busy),(app.link_btn,not app.busy),(app.open_btn,not app.busy),(app.settings_btn,not app.busy),(app.folder_btn,not app.busy),(app.history_btn,not app.busy),(app.save_btn,has),(app.play_btn,has),(app.export_all_btn,has),(app.up_btn,selected and app.sel>0),(app.down_btn,selected and app.sel<len(app.clips)-1),(app.remove_btn,selected),(app.apply_btn,selected),(app.reset_btn,selected),(app.listen_btn,selected),(app.export_clip_btn,selected),(app.e1,selected),(app.e2,selected),(app.stop_btn,app.proc is not None)):
         widget.configure(state='normal' if enabled else 'disabled')
+
+    if app.player and app.player.proc:app.stop_btn.configure(state='normal')
 
 def draw(app):
     if not hasattr(app,'cv'):return

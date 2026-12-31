@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="24" viewBox="0 0 240 24">
+  <!-- MusicCut transport, in 24 px cells. Dark palette, light variant swaps the three inks. -->
+  <g fill="none" stroke="#65E4C5" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M4 15v-3a8 8 0 0 1 16 0v3M4 13h4v7H6a2 2 0 0 1-2-2zM20 13h-4v7h2a2 2 0 0 0 2-2z"/>
+  </g>
+  <g fill="#131518">
+    <path d="M31 5.3q0-2 1.8-1L44 11q1.6 1 0 2l-11.2 6.7q-1.8 1-1.8-1Z"/>
+    <rect x="54" y="5" width="4.5" height="14" rx="1"/>
+    <rect x="61.5" y="5" width="4.5" height="14" rx="1"/>
+  </g>
+  <g fill="#F3F5F7">
+    <path d="M77 5h2.5v14H77zM91 5v14l-11-7zM112.5 5h2.5v14h-2.5zM101 5v14l11-7z"/>
+    <rect x="125.5" y="5.5" width="13" height="13" rx="1.6"/>
+    <path d="M147 9h4l5-4v14l-5-4h-4zM171 9h4l5-4v14l-5-4h-4z"/>
+  </g>
+  <g fill="none" stroke="#F3F5F7" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M159 9a4.8 4.8 0 0 1 0 6M162 6a8.8 8.8 0 0 1 0 12M183 9l6 6m-6 0 6-6"/>
+    <path d="M196 11V9a3 3 0 0 1 3-3h13l-3-3m3 3-3 3M212 13v2a3 3 0 0 1-3 3h-13l3 3m-3-3 3-3"/>
+    <path d="M219 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M219 18h3q2 0 4-3m4-6q2-3 4-3h3m-3-3 3 3-3 3"/>
+  </g>
+</svg>

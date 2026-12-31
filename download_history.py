@@ -47,7 +47,7 @@ class History(tk.Toplevel):
         y=max(0,min(self.winfo_screenheight()-h-55,parent.winfo_rooty()))
         self.geometry(f'{w}x{h}+{x}+{y}');self.minsize(850,550)
         self.states=[tr('All','Усі'),tr('Completed','Завершено'),tr('Unfinished','Незавершені'),tr('Errors','Помилки'),tr('Missing','Файл відсутній')]
-        self.uid=None;self.copying=False;self.pending=None;self.data=None;self.files={}
+        self.uid=None;self.copying=False;self.pending=None;self.data=None;self.files={};self.in_editor={}
         root=ttk.Frame(self,padding=(18,14));root.pack(fill='both',expand=True)
         root.columnconfigure(0,weight=1);root.rowconfigure(1,weight=2);root.rowconfigure(4,weight=3)
         def line(i,pad=0):
@@ -76,36 +76,54 @@ class History(tk.Toplevel):
             return tree
         self.tree=table(1,[('title',tr('Album / track','Альбом / трек'),190),('date',tr('Updated','Оновлено'),140),('format',tr('Format','Формат'),122),('count',tr('Ready','Готово'),94),('state',tr('Status','Стан'),137),('size',tr('Size','Розмір'),94)],'browse')
         self.tree.bind('<<TreeviewSelect>>',self.changed)
+        self.tree.bind('<Control-KeyPress>',lambda e:self.clip(original=True) if ui.copy_key(e) else None)
+        self.tree.bind('<<Copy>>',lambda e:self.clip(original=True))
         info=line(2,(9,3))
         self.head=ttk.Label(info,style='Section.TLabel')
-        self.copy_link=button(info,tr('Copy link','Копіювати посилання'),self.clip,'right')
+        self.import_btn=button(info,tr('Add to timeline','Додати на доріжку'),self.add,'right',True)
         self.open_btn=button(info,tr('Folder','До папки'),self.open_folder,'right')
         self.head.pack(side='left',fill='x',expand=True)
-        self.detail=ttk.Label(root,style='Meta.TLabel',anchor='w')
-        self.detail.grid(row=3,column=0,sticky='ew',pady=(0,7))
+        source=line(3,(0,7))
+        self.detail=ttk.Label(source,style='Meta.TLabel',anchor='w',width=1)
+        self.detail.pack(fill='x',pady=(0,6))
+        self.copy_link=button(source,tr('Copy link','Копіювати посилання'),self.clip,'right')
+        self.url=tk.StringVar(self)
+        self.url_field=tk.Entry(source,textvariable=self.url,state='readonly',readonlybackground=ui.BG,
+                                fg=ui.INK,selectforeground=ui.INK,selectbackground=ui.SELECTED,relief='flat',
+                                highlightthickness=1,highlightcolor=ui.ACCENT,highlightbackground=ui.LINE,
+                                font=(ui.FONT,10),width=16)
+        self.url_field.pack(side='left',fill='both',expand=True,padx=(0,6),ipadx=6)
+        self.url_field.bind('<Button-1>',self.highlight_url)
+        self.url_field.bind('<Button-3>',lambda e:self.clip())
+        self.url_field.bind('<Control-KeyPress>',lambda e:self.clip() if ui.copy_key(e) and
+                            (len(self.links())>1 or not self.url_field.selection_present()) else None)
         self.tracks=table(4,[('n','#',49),('title',tr('Track','Композиція'),220),('artist',tr('Artist','Виконавець'),148),('length',tr('Duration','Тривалість'),103),('size',tr('Size','Розмір'),95),('state',tr('Status','Стан'),139)],'extended')
         self.tracks.bind('<<TreeviewSelect>>',self.selected)
         self.tracks.bind('<Control-a>',self.select_all)
         self.tracks.bind('<Double-1>',self.show_details)
         ui.bind_title_copy(self.tracks,lambda key:self.data['tracks'][int(key)-1]['title'],
-                           lambda text:self.note.configure(text=text))
+                           lambda text:self.note.configure(text=text),self.row_url,self.to_player)
         self.note=ttk.Label(root,style='Meta.TLabel',anchor='w')
         self.note.grid(row=5,column=0,sticky='ew',pady=8)
         foot=line(6)
         self.remove=button(foot,tr('Forget','Прибрати'),self.forget)
         self.copy_btn=button(foot,tr('Copy to library','Копіювати в бібліотеку'),self.copy_files)
-        self.import_btn=button(foot,tr('Add to timeline','На доріжку'),self.add)
+        self.player_btn=button(foot,tr('Add to player','Додати до плеєра'),self.to_player)
         self.resume_btn=button(foot,tr('Resume','Продовжити'),self.resume,'right',True)
         button(foot,tr('Back','Назад'),self.close,'right')
         self.bind('<Escape>',self.close);self.protocol('WM_DELETE_WINDOW',self.close)
-        self.reload();self.deiconify();self.grab_set();self.search.focus_set()
+        self.reload();self.deiconify();self.grab_set();self.tree.focus_set()
 
     def reload(self):
         self.rows=dict(sorted(net.read_history(),key=lambda row:row[1]['updated'],reverse=True))
+        self.by_path={Path(c.path):i for i,c in enumerate(self.owner.app.clips)}
+        self.by_key={c.history_key:i for i,c in enumerate(self.owner.app.clips) if c.history_key}
         self.index={}
         for uid,d in self.rows.items():
             text=' '.join(str(t.get(k,'') or '') for t in d['tracks'] for k in ('artist','title','collection','album'))
-            self.index[uid]=(text+' '+d.get('url','')+' '+d['fmt']).casefold(),*inspect_record(d)
+            provider=net.service(d.get('url'),d['tracks'][0].get('spotify'))
+            links=' '.join(t.get('link') or '' for t in d['tracks'])
+            self.index[uid]=' '.join((text,d.get('url',''),links,provider,d['fmt'])).casefold(),*inspect_record(d)
         self.render()
     def render(self,event=None):
         last=self.uid;self.uid=None
@@ -115,6 +133,7 @@ class History(tk.Toplevel):
             text,state,files=self.index[uid]
             if self.filter.current() not in (0,state) or not all(w in text for w in words):continue
             t=d['tracks'][0];title=t.get('collection') or t.get('album') or t['title']
+            if len(d['tracks'])==1 and t['title']!=title:title=t['title']+'  ·  '+title
             when=time.strftime('%d.%m.%y  %H:%M',time.localtime(d['updated']))
             count=len(d['results']) if d['target']=='zip' and not d.get('archive') else len(files)
             self.tree.insert('','end',iid=uid,values=(title,when,d['fmt'],f"{count} / {len(d['tracks'])}",self.states[state],size_label(sum(v[1] for v in files.values()))))
@@ -125,24 +144,29 @@ class History(tk.Toplevel):
         uid=next(iter(self.tree.selection()),None)
         if uid==self.uid and event is not None:return
         self.uid=uid;self.data=d=self.rows.get(uid)
-        self.tracks.delete(*self.tracks.get_children());self.files={}
+        self.tracks.delete(*self.tracks.get_children());self.files={};self.in_editor={}
         self.folder=None;self.head.configure(text='');self.detail.configure(text='')
         state=0
         if d:
             _,state,self.files=self.index[uid]
             path=Path(d.get('archive') or d['dest'])
             self.folder=path.parent if d['target']=='zip' else path
-            src='Spotify → YouTube' if d['tracks'][0].get('spotify') else 'YouTube Music' if 'music.youtube.com' in d['url'] else 'YouTube'
+            src=net.service(d.get('url') or d['tracks'][0].get('link'),d['tracks'][0].get('spotify'))
             duration=sum(t.get('duration',0) for t in d['tracks'])
-            mode=self.owner.labels[self.owner.destinations.index(d['target'])]
-            self.head.configure(text=f'{src}   ·   {mode}   ·   {tc(duration)}')
+            for n,(item,_) in self.files.items():
+                pos=self.by_key.get(f'{uid}:{n}')
+                if pos is None and isinstance(item,Path):pos=self.by_path.get(item)
+                if pos is not None:self.in_editor[n]=pos
+            present=tr('On timeline','На доріжці')+f" {len(self.in_editor)} / {len(d['tracks'])}"
+            self.head.configure(text='   ·   '.join(x for x in (src,tc(duration),present) if x))
             self.detail.configure(text=str(path))
             for n,t in enumerate(d['tracks'],1):
                 size=self.files.get(n,(None,0))[1]
                 status=tr('Ready','Готово') if n in self.files else tr('Error','Помилка') if str(n) in d.get('errors',{}) else tr('Cached','У кеші') if str(n) in d['results'] and d['target']=='zip' and not d.get('archive') else self.states[4] if str(n) in d['results'] else tr('Waiting','Очікує')
+                if n in self.in_editor:status=tr('On timeline','На доріжці')
                 self.tracks.insert('','end',iid=str(n),values=(f'{n:02}',t['title'],t.get('artist') or '—',tc(t['duration']) if t.get('duration') else '—',size_label(size),status))
         self.resume_btn.configure(text=tr('Restore','Відновити') if state==4 else tr('Retry','Повторити') if state==3 else tr('Resume','Продовжити'))
-        for b,enabled in [(self.remove,d),(self.open_btn,self.folder and self.folder.is_dir()),(self.copy_link,d and d.get('url')),(self.resume_btn,d and state!=1)]:
+        for b,enabled in [(self.remove,d),(self.open_btn,self.folder and self.folder.is_dir()),(self.resume_btn,d and state!=1)]:
             b.configure(state='normal' if enabled and not self.copying else 'disabled')
         self.selected()
     def pick(self):
@@ -150,11 +174,23 @@ class History(tk.Toplevel):
         return [i for i in sorted(map(int,selected)) if i in self.files] if selected else sorted(self.files)
     def selected(self,event=None):
         ids=self.pick()
-        for btn in (self.import_btn,self.copy_btn):btn.configure(state='normal' if ids and not self.copying else 'disabled')
+        missing=[i for i in ids if i not in self.in_editor]
+        caption=tr('Add to timeline','Додати на доріжку')
+        if ids and not missing:caption=tr('Show on timeline','Показати на доріжці')
+        elif len(missing)<len(ids):caption=tr('Add missing','Додати відсутні')+f' ({len(missing)})'
+        self.import_btn.configure(text=caption)
+        urls=self.links()
+        self.url.set(urls[0] if len(urls)==1 else tr('Selected links','Вибрано посилань')+f' · {len(urls)}' if urls else '')
+        self.url_field.xview_moveto(0)
+        self.copy_link.configure(state='normal' if urls else 'disabled',
+                                 text=tr('Copy links','Копіювати посилання')+f' ({len(urls)})' if len(urls)>1 else tr('Copy link','Копіювати посилання'))
+        for btn in (self.import_btn,self.copy_btn,self.player_btn):btn.configure(state='normal' if ids and not self.copying else 'disabled')
+        if ids:self.player_btn.configure(text=tr('Add to player','Додати до плеєра')+f' ({len(ids)})')
+        else:self.player_btn.configure(text=tr('Add to player','Додати до плеєра'))
         if self.copying:return
         if not self.data:msg=tr('No results','Нічого не знайдено') if self.rows else tr('No downloads yet','Завантажень ще немає')
         else:
-            msg=tr('Selected','Вибрано')+f' {len(ids)}   ·   '+size_label(sum(self.files[i][1] for i in ids))+'   ·   '+tr('Ctrl / Shift to select · Ctrl+C to copy titles · Double-click for details','Ctrl / Shift для вибору · Ctrl+C копіює назви · Подвійний клік для деталей')
+            msg=tr('Selected','Вибрано')+f' {len(ids)}   ·   '+size_label(sum(self.files[i][1] for i in ids))+'   ·   '+tr('Ctrl+C for titles · Ctrl+Shift+C for links · Double-click for details','Ctrl+C — назви · Ctrl+Shift+C — посилання · Подвійний клік — деталі')
             if len(self.tracks.selection())==1:
                 error=self.data.get('errors',{}).get(self.tracks.selection()[0])
                 if error:msg=' '.join(error.split())[:115]
@@ -168,9 +204,21 @@ class History(tk.Toplevel):
         info=[t.get(k) for k in ('title','artist','album','year','link')]
         info.extend([self.data.get('archive') or self.data['results'].get(key),self.data.get('errors',{}).get(key)])
         messagebox.showinfo(self.title(),'\n'.join(str(v) for v in info if v),parent=self)
-    def clip(self):
-        self.clipboard_clear();self.clipboard_append(self.data['url'])
-        self.note.configure(text=tr('Link copied','Посилання скопійовано'))
+    def row_url(self,key):
+        return net.track_url(self.data['tracks'][int(key)-1],self.data.get('url'))
+    def links(self,original=False):
+        if not self.data:return []
+        selected=self.tracks.selection()
+        if original or not selected:
+            url=net.share_url(self.data.get('url')) or self.row_url('1')
+            return [url] if url else []
+        return list(dict.fromkeys(url for k in sorted(selected,key=int) if (url:=self.row_url(k))))
+    def highlight_url(self,event):
+        self.url_field.focus_set()
+        self.url_field.selection_range(0,'end')
+        return 'break'
+    def clip(self,original=False):
+        return ui.copy_links(self,self.links(original),lambda msg:self.note.configure(text=msg))
     def close(self,event=None):
         if self.copying:return 'break'
         self.grab_release();self.destroy()
@@ -180,12 +228,30 @@ class History(tk.Toplevel):
     def open_folder(self):
         try:os.startfile(str(self.folder.resolve()),'explore')
         except OSError as e:messagebox.showerror(self.title(),str(e),parent=self)
+    def to_player(self):
+        ids=self.pick()
+        if not ids or self.copying:return
+        files=[self.files[i][0] for i in ids]
+        meta=[dict(self.data['tracks'][i-1],url=self.row_url(str(i))) for i in ids]
+        owner=self.owner
+        app=owner.app
+        self.direct=False
+        self.close()
+        owner.dispose()
+        app.open_player().add_files(files,meta)
     def add(self):
-        items=[self.files[i][0] for i in self.pick()]
-        if not items:return
+        selected=self.pick()
+        if not selected or self.copying:return
+        ids=[i for i in selected if i not in self.in_editor]
+        items=[self.files[i][0] for i in ids]
+        origins=[(self.row_url(str(i)),f'{self.uid}:{i}') for i in ids]
+        app=self.owner.app
         d=self.owner;self.direct=False;self.close();d.dispose()
-        if isinstance(items[0],Path):d.app.import_selected(items)
-        else:d.app.import_paths([],archive_tracks=items)
+        if not items:
+            index=self.in_editor[selected[0]]
+            app.select(index);app.set_cursor(app.clips[index],0);app.fit();app.tree.focus_set()
+        elif isinstance(items[0],Path):app.import_selected(items,origins=origins)
+        else:app.import_paths([],archive_tracks=items,origins=origins)
     def copy_files(self):
         items=[self.files[i][0] for i in self.pick()]
         if not items:return
