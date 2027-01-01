@@ -8,7 +8,7 @@ from zip_picker import ZipOrderDialog
 from windows_drop import WindowsDrop
 import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
-import threading,time,tempfile
+import threading,time,tempfile,gc
 from dataclasses import replace
 
 AUDIO_GLOB=' '.join('*'+s for s in sorted(AUDIO_SUFFIXES))
@@ -16,7 +16,7 @@ def formats():return [(tr('Audio files and ZIP','Аудіофайли та ZIP')
 
 class App(tk.Tk):
     def __init__(self,persist=False):
-        super().__init__();self.title(tr('MusicCut 1.10.0 — Audio editor','MusicCut 1.10.0 — Редактор аудіо'));self.geometry('1200x780');self.minsize(960,720);self.configure(bg=ui.BG)
+        super().__init__();self.title(tr('MusicCut 1.10.1 — Audio editor','MusicCut 1.10.1 — Редактор аудіо'));self.geometry('1200x780');self.minsize(960,720);self.configure(bg=ui.BG)
         self.persist=persist;self.last_saved=None
         self.player=None
         self.player_paused=False
@@ -26,6 +26,23 @@ class App(tk.Tk):
         self.cursor=None;self.play_mode='all';self.scrub=None;self.trim_before=None;self.row_drag=None;self.row_scroll_job=None;self.undo_stack=[];self.redo_stack=[]
         self.link_window=None;self.sort_dialog=None;self.status=tk.StringVar(value=tr('Ready','Готово') if self.bin else tr('Set up FFmpeg','Налаштуйте FFmpeg'));self.build();self.draw();self._tick_job=self.after(70,self.tick);self.protocol('WM_DELETE_WINDOW',self.close)
         self.drop=WindowsDrop(self,self.import_selected)
+    def run(self):
+        # Tk resources must be finalized on the thread that created Tcl. CPython's
+        # automatic cycle collector can otherwise run inside a decoder/art worker.
+        automatic=gc.isenabled()
+        if automatic:gc.disable()
+        def collect():
+            if gc.get_count()[0]>=gc.get_threshold()[0]:
+                counts=gc.get_count()
+                gc.collect(2 if counts[2]>=10 else 1 if counts[1]>=10 else 0)
+            if not getattr(self,'closing',False):self.after(800,collect)
+        try:
+            if automatic:self.after(800,collect)
+            self.mainloop()
+        finally:
+            if automatic:
+                gc.collect()
+                gc.enable()
     def build(self):
         ui.build(self)
     def open_player(self):
@@ -53,7 +70,7 @@ class App(tk.Tk):
         for child in self.winfo_children():child.destroy()
         ui.palette()
         self.configure(bg=ui.BG)
-        self.title(tr('MusicCut 1.10.0 — Audio editor','MusicCut 1.10.0 — Редактор аудіо'))
+        self.title(tr('MusicCut 1.10.1 — Audio editor','MusicCut 1.10.1 — Редактор аудіо'))
         self.status.set(tr('Ready','Готово') if self.bin else tr('Set up FFmpeg','Налаштуйте FFmpeg'))
         self.build()
         self.refresh(save=False)
@@ -270,15 +287,25 @@ class App(tk.Tk):
         if self.busy:return
         row=self.tree.identify_row(e.y)
         if not row or self.tree.identify_region(e.x,e.y)!='cell':self.row_drag=None;return
-        self.row_drag={'iid':row,'source':int(row),'y0':e.y,'y':e.y,'active':False}
+        self.row_drag={'iid':row,'source':int(row),'x0':e.x,'y0':e.y,'y':e.y,'active':False}
+    def player_drop(self,e):
+        if e is None or not hasattr(e,'x_root') or not hasattr(e,'y_root'):return False
+        try:
+            w=self.winfo_containing(e.x_root,e.y_root)
+            return w in (self.player_btn,self.enqueue_btn) or bool(w and self.player and
+                        self.player.window and w.winfo_toplevel() is self.player.window)
+        except (KeyError,tk.TclError):return False
     def row_motion(self,e):
         d=self.row_drag
         if not d:return
         d['y']=e.y
-        if not d['active'] and abs(e.y-d['y0'])<6:return
+        if not d['active'] and max(abs(e.y-d['y0']),abs(e.x-d['x0']))<6:return
         if not d['active']:
             d['active']=True;self.tree.configure(cursor='fleur');self.row_scroll_job=self.after(120,self.row_autoscroll)
-        self.row_target();return 'break'
+        d['player']=self.player_drop(e)
+        if d['player']:self.status.set(tr('Release to add to player','Відпусти, щоб додати в плеєр'))
+        else:self.row_target()
+        return 'break'
     def row_target(self):
         d=self.row_drag
         if not d or not d['active']:return
@@ -291,8 +318,9 @@ class App(tk.Tk):
     def row_autoscroll(self):
         self.row_scroll_job=None;d=self.row_drag
         if not d or not d['active']:return
-        if d['y']<42:self.tree.yview_scroll(-1,'units');self.row_target()
-        elif d['y']>self.tree.winfo_height()-20:self.tree.yview_scroll(1,'units');self.row_target()
+        if not d.get('player'):
+            if d['y']<42:self.tree.yview_scroll(-1,'units');self.row_target()
+            elif d['y']>self.tree.winfo_height()-20:self.tree.yview_scroll(1,'units');self.row_target()
         self.row_scroll_job=self.after(120,self.row_autoscroll)
     def row_release(self,e=None):
         d=self.row_drag;self.row_drag=None
@@ -300,6 +328,13 @@ class App(tk.Tk):
             self.after_cancel(self.row_scroll_job);self.row_scroll_job=None
         if not d or not d['active']:return
         self.tree.configure(cursor='');target=self.tree.index(d['iid'])
+        if self.player_drop(e):
+            self.tree.move(d['iid'],'',d['source'])
+            p=self.open_player()
+            p.window.show_library(False)
+            p.add_clips([self.clips[d['source']]])
+            self.status.set(p.message)
+            return 'break'
         if not self.move_clip(d['source'],target):self.refresh()
         return 'break'
     def wheel_zoom(self,event):
@@ -355,9 +390,15 @@ class App(tk.Tk):
             if e.y>=44 and i==self.sel and min(abs(x-a),abs(x-b))<=8:
                 self.trim_before=self.snapshot();self.stop();c=self.clips[i];edge='start' if abs(x-a)<=abs(x-b) else 'end';self.drag=(i,edge,x,c.start,c.end,c.rate/self.scale);return 'break'
         # On either the ruler or waveform, click/drag the playhead. Resume only after release.
+        self.scrub_origin=(next((self.clips[i] for i,a,b in segments if e.y>=44 and a<=x<b),None),
+                           self.position(),self.sel)
         self.scrub=(self.proc is not None,self.play_mode);self.stop();self.seek_canvas(x);return 'break'
     def move(self,e):
-        if self.scrub:self.seek_canvas(self.cv.canvasx(e.x));return 'break'
+        if self.scrub:
+            if self.scrub_origin[0] and self.player_drop(e):
+                self.status.set(tr('Release to add to player','Відпусти, щоб додати в плеєр'))
+            else:self.seek_canvas(self.cv.canvasx(e.x))
+            return 'break'
         if not self.drag:return
         i,edge,x,a,b,ratio=self.drag;c=self.clips[i];d=round((self.cv.canvasx(e.x)-x)*ratio)
         if edge=='start':c.start=max(0,min(b-1,a+d))
@@ -372,6 +413,15 @@ class App(tk.Tk):
             self.refresh();return 'break'
         if self.scrub:
             resume,mode=self.scrub;self.scrub=None
+            clip,previous,selected=self.scrub_origin
+            self.scrub_origin=None
+            if clip and self.player_drop(e):
+                self.cursor=previous
+                self.select(selected)
+                self.playhead()
+                p=self.open_player()
+                p.add_clips([clip])
+                self.status.set(p.message)
             if resume and self.cursor:self.resume_cursor(mode,restart_finished=False)
             return 'break'
     def space(self,e):
@@ -485,6 +535,13 @@ class App(tk.Tk):
             self.position_label.configure(text=tr(f'Position {tc(self.total_position(pos),True)}  ·  Track {tc(offset,True)}',f'Позиція {tc(self.total_position(pos),True)}  ·  Трек {tc(offset,True)}'))
         else:self.position_label.configure(text=tr('Position 00:00.000','Позиція 00:00.000'))
     def tick(self):
+        try:
+            self.drop.poll()
+            if self.player and self.player.window:self.player.window.poll()
+            self.tick_audio()
+        finally:
+            if not getattr(self,'closing',False):self._tick_job=self.after(40,self.tick)
+    def tick_audio(self):
         if self.player:self.player.tick()
         if self.proc:
             c,offset=self.proc.position
@@ -499,7 +556,6 @@ class App(tk.Tk):
                 self.status.set(tr('Playback failed: ','Помилка відтворення: ')+error if error else tr('Playback finished','Відтворення завершено'))
                 self.draw()
             else:self.playhead()
-        self._tick_job=self.after(40,self.tick)
     def stop(self):
         was_playing=self.proc is not None or bool(self.queue)
         pos=self.position()
@@ -586,6 +642,8 @@ class App(tk.Tk):
                     else:checked(copy_command(self.bin,cs[0],tmp) if m=='copy' else exact_command(self.bin,cs,tmp,m));out=probe(self.bin,tmp)
                     if m not in ('copy','mp3') and (out.samples!=sum(c.end-c.start for c in cs) or out.rate!=cs[0].rate or out.channels!=cs[0].channels):raise RuntimeError(tr('Sample count or audio format verification failed.','Перевірка кількості семплів або параметрів не пройшла.'))
                     if m=='copy' and p.suffix.lower()=='.mp3':restore_mp3_art(cs,tmp)
+                    from player_art import preserve_cover
+                    preserve_cover(cs,tmp)
                     os.replace(tmp,p);done.append(str(p))
                 except Exception as e:errors.append(f'{p.name}: {e}')
                 finally:
@@ -603,6 +661,10 @@ class App(tk.Tk):
         if errors:messagebox.showwarning(tr('Export','Експорт'),tr(f'Saved: {len(done)}\n\n',f'Збережено: {len(done)}\n\n')+'\n'.join(errors))
         else:messagebox.showinfo(tr('Export complete','Експорт завершено'),tr('Saved:\n','Збережено:\n')+'\n'.join(done))
     def close(self):
+        if self.player and self.player.file_job:
+            self.status.set(tr('Finishing the file operation…','Завершую роботу з файлом…'))
+            if not getattr(self,'close_job',None):self.close_job=self.after(100,self.close_when_ready)
+            return
         if self.link_window:
             self.quit_after_links=True;self.link_window.close();return
         if getattr(self,'exporting',False):
@@ -611,9 +673,15 @@ class App(tk.Tk):
             return
         if self.busy and not messagebox.askyesno(tr('Quit','Завершити'),tr('Processing is still in progress. Quit anyway?','Триває обробка. Закрити програму?')):return
         self.stop();self.destroy()
+    def close_when_ready(self):
+        self.close_job=None
+        self.close()
     def destroy(self):
+        if getattr(self,'closing',False):return
         if getattr(self,"link_window",None):
             self.quit_after_links=True;self.link_window.close();return
+        self.closing=True
+        if getattr(self,'close_job',None):self.after_cancel(self.close_job)
         if hasattr(self,"audio_ctrl"):self.audio_ctrl.cancel()
         if self.player:self.player.close()
         if self.proc:
@@ -627,6 +695,16 @@ class App(tk.Tk):
             try:self.after_cancel(self._tick_job)
             except tk.TclError:pass
         super().destroy()
+        # Widget.master and bound commands keep cycles back to this interpreter.
+        # Release them while the owner is still running, including test/reopen
+        # cases where a later background worker would otherwise finalize Tk.
+        self.options.clear()
+        self.transport_icons.clear()
+        self.player=None
+        for name,value in list(vars(self).items()):
+            if isinstance(value,(tk.Misc,tk.Variable,tk.Image,ui.tkfont.Font)):
+                setattr(self,name,None)
+        gc.collect()
 
 if __name__=='__main__':
     # Keep the extracted runtime in use until this editor process exits.
@@ -635,5 +713,5 @@ if __name__=='__main__':
     app=App(persist=True)
     if len(sys.argv)>1:app.after(150,lambda:app.import_selected(sys.argv[1:]))
     else:app.after_idle(app.restore_timeline)
-    app.mainloop()
+    app.run()
 

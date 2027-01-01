@@ -153,6 +153,11 @@ class LinkDialog(tk.Toplevel):
         self.menu=tk.Menu(self.cv,tearoff=False,bg=ui.SURFACE,fg=ui.INK,activebackground=ui.SELECTED,activeforeground=ui.INK)
         self.menu.add_command(label=tr('Copy title','Копіювати назву'),accelerator='Ctrl+C',command=self.copy_current)
         self.menu.add_command(label=tr('Copy link','Копіювати посилання'),accelerator='Ctrl+Shift+C',command=lambda:self.copy_current(True))
+        self.menu.add_separator()
+        self.menu.add_command(label=tr('Change cover…','Змінити обкладинку…'),command=self.choose_picture)
+        self.menu.add_command(label=tr('Set cover for selected tracks…','Обкладинка для вибраних треків…'),command=lambda:self.choose_picture(True))
+        self.menu.add_command(label=tr('Restore original cover','Повернути початкову обкладинку'),command=self.reset_picture)
+        self.picture_job=False
         self.cv.bind('<Button-3>',self.popup)
         self.target.bind('<<ComboboxSelected>>',self.location)
         self.controls=[self.ask_btn,self.location_btn,self.history_btn,self.paste_btn,self.entry,self.go,self.updater,self.all,self.none,self.fmt,self.pattern,self.auto_btn,self.parallel,self.target]
@@ -245,15 +250,44 @@ class LinkDialog(tk.Toplevel):
         return left<=e.x<=right and 0<=i<len(self.tracks)
     def hover(self,e):
         if not 0<=self.index(e)<len(self.tracks):cursor='arrow'
-        elif self.over_copy(e) or (not self.batch and e.x<48):cursor='hand2'
+        elif self.over_copy(e) or (not self.batch and (e.x<48 or 87<=e.x<=129)):cursor='hand2'
         else:cursor='arrow' if self.batch else 'fleur'
         self.cv.configure(cursor=cursor)
     def popup(self,e):
         i=self.index(e)
         if not 0<=i<len(self.tracks):return
         self.current_track=self.tracks[i];self.cv.focus_set();self.paint()
+        editable=not (self.batch or self.active or self.picture_job)
+        for idx,enabled in ((3,True),(4,any(t.chosen for t in self.tracks)),(5,self.current_track.custom_picture)):
+            self.menu.entryconfigure(idx,state='normal' if editable and enabled else 'disabled')
         self.menu.tk_popup(e.x_root,e.y_root)
         return 'break'
+    def reset_picture(self):
+        if self.current_track and not (self.active or self.batch or self.picture_job):
+            self.current_track.custom_picture=''
+            self.paint()
+    def choose_picture(self,group=False):
+        if self.active or self.batch or self.picture_job:return
+        tracks=[t for t in self.tracks if t.chosen and not t.reason] if group else [self.current_track]
+        if not tracks or tracks[0] is None:return
+        name=filedialog.askopenfilename(parent=self,title=tr('Choose a cover','Вибери обкладинку'),
+                                       filetypes=[('JPG, PNG, WebP','*.jpg *.jpeg *.png *.webp')])
+        if not name:return
+        self.picture_job=True
+        self.start.configure(state='disabled')
+        self.state_text.set(tr('Reading cover…','Читаю обкладинку…'))
+        events=self.events
+        def prepare():
+            try:
+                from pathlib import Path
+                from player_art import bounded_read,jpeg,decode
+                data=jpeg(bounded_read(Path(name)))
+                icon=io.BytesIO()
+                from PIL import ImageOps
+                ImageOps.pad(decode(data,42),(42,42)).save(icon,'PNG')
+                events.put(('custom',tracks,net.store_picture(data),icon.getvalue(),''))
+            except Exception as exc:events.put(('custom',tracks,None,None,str(exc)))
+        self.images.submit(prepare)
     def step_row(self,step):
         if not self.tracks or self.drag:return 'break'
         i=self.tracks.index(self.current_track)+step if self.current_track in self.tracks else 0
@@ -333,13 +367,18 @@ class LinkDialog(tk.Toplevel):
             t=self.tracks[i]
             if not t.reason:t.chosen=not t.chosen
             self.count();self.paint()
-        else:self.drag=(i,i,e.y)
+        else:
+            self.picture_press=87<=e.x<=129
+            self.drag=(i,i,e.y)
     def motion(self,e):
         if not self.drag:return
         self.drag=(self.drag[0],max(0,min(len(self.tracks)-1,self.index(e))),e.y);self.paint()
     def release(self,e):
         if not self.drag:return
-        i,j,_=self.drag;self.drag=None;self.tracks.insert(j,self.tracks.pop(i));self.count();self.paint()
+        i,j,_=self.drag;self.drag=None
+        if i==j and getattr(self,'picture_press',False) and e and 87<=e.x<=129:
+            self.choose_picture();return
+        self.tracks.insert(j,self.tracks.pop(i));self.count();self.paint()
     def thumbnail(self,url):
         if not url or url in self.loading or self.closing:return
         self.loading.add(url)
@@ -368,7 +407,8 @@ class LinkDialog(tk.Toplevel):
                 c.create_rectangle(14,mid-8,30,mid+8,fill=ui.ACCENT if t.chosen else ui.BG,outline=ui.ACCENT if t.chosen else ui.MUTED)
                 if t.chosen:c.create_line(17,mid,21,mid+4,28,mid-4,fill=ui.SURFACE,width=2)
             c.create_text(60,mid,text=f'{i+1:02d}',fill=ui.SECONDARY,font=(ui.MONO,10))
-            if t.cover in self.covers:c.create_image(108,mid,image=self.covers[t.cover])
+            if t.custom_picture in self.covers:c.create_image(108,mid,image=self.covers[t.custom_picture])
+            elif t.cover in self.covers:c.create_image(108,mid,image=self.covers[t.cover])
             else:
                 c.create_rectangle(87,y+9,129,y+51,fill=ui.RAISED,outline='')
                 for j,n in enumerate([4,9,13,8,5]):c.create_line(98+5*j,mid-n,98+5*j,mid+n,fill=ui.ACCENT,width=2)
@@ -452,7 +492,7 @@ class LinkDialog(tk.Toplevel):
         ctrl=net.Control()
         self.launch('update',lambda:net.update(ctrl),ctrl)
     def begin(self):
-        if self.active:return
+        if self.active or self.picture_job:return
         if self.batch:
             if self.batch.errors:
                 for n in self.batch.errors:self.stats.pop(n,None)
@@ -515,7 +555,17 @@ class LinkDialog(tk.Toplevel):
         for _ in range(200):
             try:event=self.events.get_nowait()
             except queue.Empty:break
-            if event[0]=='image':
+            if event[0]=='custom':
+                self.picture_job=False
+                _,tracks,digest,preview,error=event
+                if digest:
+                    self.covers[digest]=tk.PhotoImage(master=self,data=preview)
+                    for t in tracks:t.custom_picture=digest
+                if not self.active:
+                    self.state_text.set(error or tr('Cover selected','Обкладинку вибрано'))
+                    self.count()
+                dirty=True
+            elif event[0]=='image':
                 self.covers[event[1]]=tk.PhotoImage(master=self,data=event[2]);dirty=True
             elif event[0]=='progress':
                 self.stats[event[1]]=event[2:];dirty=True

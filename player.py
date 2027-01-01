@@ -10,7 +10,7 @@ import random
 import threading
 import time
 
-from archive_import import AUDIO_SUFFIXES, ImportTrack, materialize_ordered
+from archive_import import AUDIO_SUFFIXES, ImportTrack, materialize_ordered,scan_inputs
 from engine import Clip, probe
 from playback import Session
 import preferences as prefs
@@ -40,7 +40,7 @@ def unpack_clip(row):
 
 
 def track_key(c):
-    return (os.path.normcase(c.path),c.start,c.end,c.rate)
+    return (os.path.normcase(c.path),c.start,None if c.end==c.samples else c.end,c.rate)
 
 
 class Player:
@@ -60,6 +60,8 @@ class Player:
         self.errors=set()
         self.message=''
         self.save_at=None
+        self.checkpoint_at=time.monotonic()+12
+        self.file_job=None
         self.path=prefs.path.parent/'playlist.json'
         if app.persist:self.restore()
 
@@ -121,8 +123,9 @@ class Player:
 
     def hide(self):
         if self.window:
-            self.window.destroy()
+            old=self.window
             self.window=None
+            old.destroy()
 
     def index(self,track=None):
         target=track or self.current
@@ -130,11 +133,12 @@ class Player:
 
     def add_clips(self,clips):
         # Snapshot trim points now, even if another batch is being analyzed.
+        if self.window:self.window.show_library(False)
         copies=[replace(c,peaks=[]) for c in clips]
         if self.loading:self.pending.append((copies,None))
         else:self.append(copies)
 
-    def append(self,clips,skipped=0):
+    def append(self,clips,skipped=0,play=False):
         known={track_key(c):c for c in self.tracks}
         count=0
         for c in clips:
@@ -145,7 +149,7 @@ class Player:
                 count+=1
             elif c.source_url and not known[key].source_url:
                 known[key].source_url=c.source_url
-        if clips and not self.proc:
+        if clips and not self.proc and (not self.current or not self.offset):
             first=known[track_key(clips[0])]
             if first is not self.current:self.current,self.offset=first,0
         if self.proc:self.proc.order=tuple(self.tracks)
@@ -154,34 +158,48 @@ class Player:
         if skipped:msg+=tr(f'  ·  Unavailable: {skipped}',f'  ·  Недоступно: {skipped}')
         self.note(msg)
         self.changed(True)
+        if play and clips:self.play(self.index(known[track_key(clips[0])]))
 
-    def add_files(self,items,metadata=None):
-        """History passes either one ZIP selection or a list of completed paths."""
+    def add_files(self,items,metadata=None,play=False):
+        """One ordered batch may mix disk files and songs in multiple archives."""
         if not items or not self.app.ensure():return
+        if self.window:self.window.show_library(False)
         from link_engine import Control,share_url
         items=list(items)
         metadata=metadata if metadata is not None else [{} for _ in items]
         if self.loading:
-            self.pending.append((items,metadata))
+            self.pending.append((items,metadata,play))
             return
         folder=self.app.bin
         self.loading=ctrl=Control()
         events=self.events
         self.note(tr('Reading audio…','Читаю аудіо…'))
         def read():
-            result=[]
+            result=[];skipped=0
             try:
-                if isinstance(items[0],ImportTrack):
-                    paths,_=materialize_ordered(items)
-                    if len(paths)!=len(items):return
-                else:paths=items
-                for i,(path,info) in enumerate(zip(paths,metadata),1):
+                rows=[];groups={}
+                for item,info in zip(items,metadata):
                     if ctrl.stop.is_set():return
-                    events.put(('progress',i,len(items)))
+                    if not isinstance(item,ImportTrack) and Path(item).suffix.lower()=='.zip':
+                        entries,_=scan_inputs([item])
+                        if not entries:skipped+=1
+                    else:entries=[item]
+                    for entry in entries:
+                        rows.append((entry,info))
+                        if isinstance(entry,ImportTrack):groups.setdefault(entry.path,[]).append(entry)
+                resolved={}
+                for entries in groups.values():
+                    if ctrl.stop.is_set():return
+                    try:paths,_=materialize_ordered(entries)
+                    except (OSError,ValueError,RuntimeError):continue
+                    if len(paths)==len(entries):resolved.update(zip(entries,paths))
+                for i,(item,info) in enumerate(rows,1):
+                    if ctrl.stop.is_set():return
+                    events.put(('progress',i,len(rows)))
                     try:
-                        path=Path(path)
+                        path=Path(resolved[item] if isinstance(item,ImportTrack) else item)
                         if path.suffix.lower() not in AUDIO_SUFFIXES or not path.is_file():continue
-                        c=probe(folder,path,ctrl)
+                        c=probe(folder,path,ctrl,quick=True)
                         c.source_url=share_url(info.get('url'))
                         for field in ('title','artist','album'):
                             if info.get(field):setattr(c,field,str(info[field]))
@@ -191,8 +209,73 @@ class Player:
                 # A cancelled probe or broken archive must release the next batch.
                 if ctrl.stop.is_set():return
             finally:
-                if not ctrl.stop.is_set():events.put(('batch',result,len(items)-len(result)))
+                if not ctrl.stop.is_set():events.put(('batch',result,(max(0,len(rows)-len(result))+skipped,play)))
         threading.Thread(target=read,daemon=True,name='musiccut-playlist').start()
+
+    def file_action(self,kind,work,caption):
+        """Keep the worker independent of the lifetime of its view."""
+        from link_engine import Control
+        if self.file_job:return
+        self.file_job=ctrl=Control()
+        self.note(caption)
+        self.changed()
+        events=self.events
+        def run():
+            try:result=work(ctrl)
+            except Exception as exc:events.put(('file_error',kind,str(exc)))
+            else:events.put(('file_done',kind,result))
+        threading.Thread(target=run,daemon=False,name='musiccut-'+kind).start()
+
+    def change_cover(self,c,source):
+        from player_art import change
+        def work(ctrl):
+            change(c.path,source,ctrl)
+            return c.path
+        self.file_action('art',work,tr('Updating cover…','Змінюю обкладинку…'))
+
+    def save_with_cover(self,c,dest,picture=False):
+        from player_art import save_copy
+        folder=self.app.bin
+        self.file_action('save',lambda ctrl:save_copy(folder,c,dest,ctrl,picture=picture),
+                         tr('Saving a copy…','Зберігаю копію…'))
+
+    def trash_downloads(self,paths):
+        from player_library import recycle
+        paths=list(dict.fromkeys(map(Path,paths)))
+        if not paths or self.file_job or self.loading:return
+        if self.app.busy or any(Path(c.path) in paths for c in self.app.clips):
+            self.note(tr('Finish editing and remove the track from the timeline first.',
+                         'Спочатку заверши редагування та вилучи цей трек із доріжки.'))
+            return
+        if self.proc and any(Path(c.path) in paths for c in self.tracks):self.pause()
+        def work(ctrl):
+            moved=[];errors=[]
+            for path in paths:
+                if ctrl.stop.is_set():break
+                try:recycle(path)
+                except Exception as exc:errors.append(f'{path.name} · {exc}')
+                else:moved.append(path)
+            return moved,errors
+        self.file_action('trash',work,tr('Moving to Recycle Bin…','Переміщую до Кошика…'))
+
+    def file_finished(self,kind,result,failed=False):
+        self.file_job=None
+        if failed:
+            self.note(tr('Could not complete: ','Не вдалося виконати: ')+result[:170])
+        elif kind=='art':
+            if self.window and self.current and self.current.path==result:self.window.cover()
+            self.note(tr('Cover updated. Save a copy to embed it.', 'Обкладинку змінено. Збережи копію, щоб вбудувати її у файл.'))
+        elif kind=='save':
+            self.note(tr('Saved: ','Збережено: ')+result.name)
+        elif kind=='trash':
+            moved,errors=result
+            self.remove([i for i,c in enumerate(self.tracks) if Path(c.path) in moved])
+            self.note(tr('Moved to Recycle Bin: ','У Кошику: ')+str(len(moved))+
+                      (('  ·  '+errors[0]) if errors else ''))
+        if self.window:
+            if self.window.in_library and kind in ('save','trash'):self.window.scan_library()
+            self.window.refresh()
+            if failed or (kind=='trash' and result[1]):self.window.note.configure(text=self.message)
 
     def set_volume(self,value):
         self.volume=min(100,max(0,round(value)))
@@ -304,13 +387,15 @@ class Player:
             kind,a,b=self.events.get_nowait()
             if kind=='batch':
                 self.loading=None
-                self.append(a,b)
+                self.append(a,*b)
                 while self.pending and not self.loading:
-                    items,meta=self.pending.popleft()
+                    items,meta,*opts=self.pending.popleft()
                     if meta is None:self.append(items)
-                    else:self.add_files(items,meta)
+                    else:self.add_files(items,meta,*opts)
             elif kind=='progress':self.note(tr('Reading audio','Читаю аудіо')+f'  {a} / {b}')
             elif kind=='cover' and self.window:self.window.cover_ready(a,b)
+            elif kind=='library' and self.window:self.window.library_ready(a,b)
+            elif kind in ('file_done','file_error'):self.file_finished(a,b,kind=='file_error')
         proc=self.proc
         if proc:
             c,offset=proc.position
@@ -340,10 +425,14 @@ class Player:
                 else:self.note(tr('Queue finished','Черга завершилася'))
                 self.changed()
             elif self.window:self.window.refresh()
-        if self.save_at and time.monotonic()>=self.save_at:self.save()
+        now=time.monotonic()
+        if (self.save_at and now>=self.save_at) or (self.proc and now>=self.checkpoint_at):
+            self.save()
+            self.checkpoint_at=now+12
 
     def close(self):
         if self.loading:self.loading.cancel()
+        if self.file_job:self.file_job.cancel()
         self.pending.clear()
         self.pause()
         self.save()

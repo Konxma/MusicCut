@@ -1,4 +1,14 @@
-# MusicCut 1.10.0
+# MusicCut 1.10.1
+
+## Downloads and covers
+
+Drag audio files or ZIPs from Explorer onto the player. Drag a track row or the body of a waveform to the player or the Player button to copy its current trim. Drag rows in the queue to reorder. You can minimize the editor while keeping the player visible. The player saves its position during playback and does not start automatically.
+
+Open **Player → Downloads** to search local tracks from previous downloads and the current and legacy MusicCut download folders. Select tracks across albums with Ctrl or Shift and choose **Add to queue**. Double-click a track to play it. **Remove** only changes the queue. **Recycle…** in Downloads asks before sending selected files to the Windows Recycle Bin. Tracks on the current timeline and entries inside ZIPs are protected. History remains available.
+
+Click the player artwork or drop a JPG, PNG or WebP to change it. **Save with cover** writes a separate copy. The **…** menu saves just the image or restores the original. When importing links, click the thumbnail to pick artwork or right-click a row to set one cover for the selected tracks.
+
+Whole tracks in common tagged formats keep their audio packets. WebM Opus and Vorbis are remuxed to Opus and Ogg when adding artwork. Compressed cuts follow packet boundaries. WAV and FLAC cuts use sample boundaries. Some players ignore cover tags in WAV files.
 
 ## Music player
 Open Player next to Undo and Redo. Add local files, use Add timeline to copy the edited sequence, or click To player below the track list for a single trimmed track. In History, select tracks with Ctrl or Shift and click Add to player. With no individual selection this adds all available tracks from the highlighted download, including completed ZIPs. Identical files with the same trim points appear once. The queue and the editor keep independent copies of the trim points. Removing a song from the queue leaves your original file, timeline and download history intact.

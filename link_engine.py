@@ -38,6 +38,7 @@ class Track:
     album_cover:str=''
     media_id:str=''
     page:str=''
+    custom_picture:str=''
 
 def parse_link(text):
     text=text.strip()
@@ -428,7 +429,33 @@ def artwork(url,ctrl):
     except Stop:raise
     except Exception:return None
 
+def chosen_picture(digest):
+    if not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest):
+        raise ValueError(tr('Invalid cover reference.','Неправильне посилання на обкладинку.'))
+    path=ROOT/'Covers'/('selected-'+digest+'.jpg')
+    with path.open('rb') as f:data=f.read(10*1024**2+1)
+    if hashlib.sha256(data).hexdigest()!=digest or len(data)>10*1024**2:
+        raise ValueError(tr('Cover has changed. Choose it again.','Зображення змінено. Вибери його ще раз.'))
+    return data
+
+def store_picture(image):
+    folder=ROOT/'Covers'
+    folder.mkdir(parents=True,exist_ok=True)
+    digest=hashlib.sha256(image).hexdigest()
+    path=folder/('selected-'+digest+'.jpg')
+    with tempfile.NamedTemporaryFile(dir=folder,delete=False) as f:
+        tmp=Path(f.name)
+        try:
+            f.write(image);f.close()
+            tmp.replace(path)
+        finally:
+            f.close();tmp.unlink(missing_ok=True)
+    return digest
+
 def track_artwork(t,data,ctrl):
+    if t.custom_picture:
+        ctrl.check()
+        return chosen_picture(t.custom_picture)
     urls=[t.cover,t.album_cover,thumb(data)] if t.spotify else [thumb(data),t.cover,t.album_cover]
     urls.append(data.get('thumbnail'))
     urls.extend(x.get('url') for x in reversed(data.get('thumbnails') or []) if isinstance(x,dict))
@@ -488,31 +515,41 @@ def publish(src,dest,ctrl):
         finally:
             out.close();tmp.unlink(missing_ok=True)
 
-def embed_cover(out,cover,track,n):
+def embed_cover(out,cover,track=None,n=None):
     """Write native picture fields after muxing, without changing the audio stream."""
     from mutagen.flac import Picture,FLAC
-    from mutagen.id3 import APIC,ID3,TIT2,TPE1,TALB,TRCK,TDRC
+    from mutagen.id3 import APIC,ID3,ID3NoHeaderError,TIT2,TPE1,TALB,TRCK,TDRC
     from PIL import Image
     data=cover.read_bytes()
     ext=out.suffix.lower()
-    if ext in ('.mp3','.wav'):
+    if ext in ('.mp3','.wav','.aif','.aiff','.aifc'):
         if ext=='.mp3':
-            tags=ID3(out)
+            try:tags=ID3(out)
+            except ID3NoHeaderError:tags=ID3()
         else:
-            from mutagen.wave import WAVE
-            wave=WAVE(out)
+            if ext=='.wav':
+                from mutagen.wave import WAVE
+                wave=WAVE(out)
+            else:
+                from mutagen.aiff import AIFF
+                wave=AIFF(out)
             if wave.tags is None:wave.add_tags()
             tags=wave.tags
-        for field,value in [(TIT2,track.title),(TPE1,track.artist),(TALB,track.album),(TRCK,str(n)),(TDRC,track.year)]:
-            if value:tags.add(field(encoding=1,text=[str(value).replace('\0','')[:500]]))
-        tags.delall('APIC')
-        tags.add(APIC(encoding=0,mime='image/jpeg',type=3,desc='Cover',data=data))
-        tags.update_to_v23()
-        if ext=='.mp3':tags.save(out,v2_version=3)
-        else:wave.save(v2_version=3)
-    elif ext=='.m4a':
+        if track:
+            for field,value in [(TIT2,track.title),(TPE1,track.artist),(TALB,track.album),(TRCK,n),(TDRC,track.year)]:
+                if value:tags.add(field(encoding=1,text=[str(value).replace('\0','')[:500]]))
+        other=[p for p in tags.getall('APIC') if p.type!=3]
+        desc='Cover'
+        while any(p.desc==desc for p in other):desc+=' '
+        tags.setall('APIC',other+[APIC(encoding=0,mime='image/jpeg',type=3,desc=desc,data=data)])
+        ver=3 if track or tags.version[1]==3 else 4
+        if ver==3:tags.update_to_v23()
+        if ext=='.mp3':tags.save(out,v2_version=ver)
+        else:wave.save(v2_version=ver)
+    elif ext in ('.m4a','.mp4','.alac'):
         from mutagen.mp4 import MP4, MP4Cover
         audio=MP4(out)
+        if audio.tags is None:audio.add_tags()
         audio['covr']=[MP4Cover(data,imageformat=MP4Cover.FORMAT_JPEG)]
         audio.save()
     elif ext in ('.opus','.ogg','.flac'):
@@ -521,14 +558,19 @@ def embed_cover(out,cover,track,n):
             pic.width,pic.height=im.size
         pic.depth=24
         if ext=='.flac':
-            audio=FLAC(out);audio.clear_pictures();audio.add_picture(pic)
+            audio=FLAC(out)
+            other=[p for p in audio.pictures if p.type!=3]
+            audio.clear_pictures();audio.add_picture(pic)
+            for p in other:audio.add_picture(p)
         else:
             import base64
-            from mutagen.oggopus import OggOpus
-            from mutagen.oggvorbis import OggVorbis
-            audio=OggOpus(out) if ext=='.opus' else OggVorbis(out)
+            import mutagen
+            audio=mutagen.File(out)
+            if audio is None:raise ValueError(tr('Invalid Ogg audio','Некоректний файл Ogg'))
+            if audio.tags is None:audio.add_tags()
             audio['metadata_block_picture']=[base64.b64encode(pic.write()).decode('ascii')]
         audio.save()
+    else:raise ValueError(tr('This format does not support cover tags.','Формат не підтримує теги обкладинки.'))
 
 def convert(bin_dir,source,track,n,fmt,ctrl,cover=None):
     probe=json.loads(ctrl.run([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_entries','stream=codec_name,bit_rate','-of','json',source]))

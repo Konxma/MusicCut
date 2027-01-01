@@ -69,6 +69,7 @@ def bind_title_copy(tree,get_title,feedback,get_url=None,add_player=None):
     tree.bind('<Button-3>',popup)
     tree.bind('<Control-KeyPress>',lambda e:copy(e.state&1) if copy_key(e) else None)
     tree.bind('<<Copy>>',lambda e:copy())
+    return menu
 
 def install_space(app):
     """Route plain Space before Tk's focused button can invoke a second command."""
@@ -423,12 +424,18 @@ def resize_name(app,e=None):
     if not hasattr(app,'name_label') or (e and e.widget is not app):return
     if 0<=app.sel<len(app.clips):
         w=max(180,app.name_label.master.winfo_width()-4)
-        app.clip_name.set(elide(app.clips[app.sel].name,w,tkfont.Font(font=('Segoe UI Semibold',11))))
+        if not hasattr(app,'clip_font'):app.clip_font=tkfont.Font(app,font=('Segoe UI Semibold',11))
+        name=elide(app.clips[app.sel].name,w,app.clip_font)
+        if app.clip_name.get()!=name:app.clip_name.set(name)
 
 def elide(text,pixels,font):
     if font.measure(text)<=pixels:return text
-    while text and font.measure(text+'…')>pixels:text=text[:-1]
-    return text+'…' if text else ''
+    lo,hi=0,len(text)
+    while lo<hi:
+        mid=(lo+hi+1)//2
+        if font.measure(text[:mid]+'…')<=pixels:lo=mid
+        else:hi=mid-1
+    return text[:lo]+'…' if lo else ''
 
 def update_fields(app):
     if 0<=app.sel<len(app.clips):

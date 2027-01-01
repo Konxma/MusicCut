@@ -50,17 +50,26 @@ class Clip:
     @property
     def length(self):return (self.end-self.start)/self.rate
 
-def probe(bin_dir,path,ctrl=None):
+def probe(bin_dir,path,ctrl=None,*,quick=False):
     d=json.loads(checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_entries',
-                          'stream=sample_rate,channels,channel_layout,codec_name,sample_fmt,bits_per_raw_sample,bits_per_sample:stream_tags=title,artist,album,album_artist:format_tags=title,artist,album,album_artist',
+                          'stream=sample_rate,channels,channel_layout,codec_name,sample_fmt,bits_per_raw_sample,bits_per_sample,duration:stream_tags=title,artist,album,album_artist:format=duration:format_tags=title,artist,album,album_artist',
                           '-of','json',path],ctrl))
     if not d.get('streams'): raise RuntimeError(tr('No audio stream found','У файлі немає аудіо'))
     s=d['streams'][0]; rate=int(s['sample_rate']); channels=int(s['channels'])
     def integer(v):
         try:return int(v)
         except (ValueError,TypeError):return 0
-    raw=checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_frames','-show_entries','frame=nb_samples','-of','csv=p=0',path],ctrl).decode('utf-8','replace')
-    samples=sum(int(v) for line in raw.splitlines() if (v:=line.strip().split(',')[0]).isdigit())
+    samples=0
+    if quick:
+        # For listening, use the media header instead of decoding an entire album.
+        # Editing and precision exports always use the exact sample count below.
+        try:
+            duration=float(s.get('duration') or d.get('format',{}).get('duration') or 0)
+            if 0<duration<10**8:samples=round(duration*rate)
+        except (TypeError,ValueError,OverflowError):pass
+    if samples<=0:
+        raw=checked([bin_dir/'ffprobe.exe','-v','error','-select_streams','a:0','-show_frames','-show_entries','frame=nb_samples','-of','csv=p=0',path],ctrl).decode('utf-8','replace')
+        samples=sum(int(v) for line in raw.splitlines() if (v:=line.strip().split(',')[0]).isdigit())
     if samples<1:raise RuntimeError(tr('Could not count audio samples','Не вдалося визначити кількість аудіосемплів'))
     tags={k.casefold():v.strip() for part in (s,d.get('format',{})) for k,v in part.get('tags',{}).items()
           if isinstance(v,str) and v.strip()}

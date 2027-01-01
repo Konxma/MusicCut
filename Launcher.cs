@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Local lossless audio editor")]
 [assembly: AssemblyProduct("MusicCut")]
 [assembly: AssemblyCompany("MusicCut")]
-[assembly: AssemblyVersion("1.10.0.0")]
-[assembly: AssemblyFileVersion("1.10.0.0")]
+[assembly: AssemblyVersion("1.10.1.0")]
+[assembly: AssemblyFileVersion("1.10.1.0")]
 
 internal sealed class SetupView : Form
 {
@@ -228,7 +228,7 @@ internal static class Program
         using(var writer=new StreamWriter(log,false,System.Text.Encoding.UTF8))
         {
             writer.WriteLine("MusicCut bundled runtime: "+installed);
-            foreach(string script in new[]{"test_engine.py","test_ui.py","test_zip_import.py","test_zip_ui.py","test_transport.py","test_links.py","test_player.py"})
+            foreach(string script in new[]{"test_engine.py","test_ui.py","test_zip_import.py","test_zip_ui.py","test_transport.py","test_links.py","test_player.py","test_player_files.py"})
             {
                 var psi=Python(installed,script,true);psi.RedirectStandardOutput=true;psi.RedirectStandardError=true;
                 using(var p=Process.Start(psi)){string stdout=p.StandardOutput.ReadToEnd();string stderr=p.StandardError.ReadToEnd();p.WaitForExit();writer.WriteLine(script+": "+p.ExitCode);writer.WriteLine(stdout);writer.WriteLine(stderr);if(p.ExitCode!=0)result=1;}
